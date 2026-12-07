@@ -54,7 +54,7 @@ pub fn stamp(path: &Path) -> Result<String, String> {
     Ok(format!("{}:{modified}", meta.len()))
 }
 
-fn safe_name(name: &str) -> bool {
+pub(super) fn safe_name(name: &str) -> bool {
     matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(),
         [Component::Normal(part)] if *part == std::ffi::OsStr::new(name))
         && !(cfg!(windows)

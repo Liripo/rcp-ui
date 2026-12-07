@@ -1,10 +1,10 @@
-import { Text, View } from "nsh";
-import { Button as BaseButton } from "nsh/base";
+import { Text, View, type ViewRef } from "nsh";
 import type { Entry } from "rcp-native";
 import { colors } from "./vendor/theme";
 import { fileAppearance, filePalette, linkIcon } from "./file-icons";
-import { IconButton } from "./vendor/ui/button";
-import { ChevronRight, Icon } from "./vendor/ui/lib/icons";
+import { Icon } from "./vendor/ui/lib/icons";
+import { fileSize } from "./file-size";
+import { tooltipBubble } from "./tooltip";
 
 export { Button, IconButton } from "./vendor/ui/button";
 export {
@@ -37,13 +37,24 @@ export function FileRow(props: {
   selected: boolean;
   select: () => void;
   enter: () => void;
+  accessibilityLabel?: string;
 }) {
+  let row: ViewRef | undefined;
   return (
     <View class="flex-row items-center px-2" style={{ height: 34 }}>
-      <BaseButton
-        accessibilityLabel={props.entry.name}
-        selected={props.selected}
-        onPress={props.select}
+      <View
+        role="button"
+        focusable
+        ref={(value) => { row = value; }}
+        accessibilityLabel={props.accessibilityLabel ?? props.entry.name}
+        tooltip={tooltipBubble(props.accessibilityLabel ?? props.entry.name)}
+        accessibilityDescription={fileAppearance(props.entry.name, props.entry.file).label}
+        accessibilityState={{ selected: props.selected }}
+        onPress={(event) => {
+          row?.focus();
+          props.select();
+          if (event.clickCount === 2 || event.clickCount === 0) props.enter();
+        }}
         class="flex-1 flex-row items-center gap-2 rounded-md px-2"
         style={{
           height: 30,
@@ -62,19 +73,10 @@ export function FileRow(props: {
         <If when={props.entry.symlink}>
           <Icon icon={linkIcon} size={12} tint={colors.mutedForeground} />
         </If>
-        <Text class="text-xs text-muted-foreground">
-          {fileAppearance(props.entry.name, props.entry.file).label}
-          {props.entry.symlink ? "链接" : ""}
+        <Text class="text-xs text-muted-foreground" style={{ width: 74, textAlign: "right" }}>
+          {props.entry.file ? fileSize(props.entry.size) : "—"}
         </Text>
-      </BaseButton>
-      <If when={!props.entry.file} else={<View style={{ width: 24 }} />}>
-        <IconButton
-          size="sm"
-          icon={ChevronRight}
-          accessibilityLabel={`打开 ${props.entry.name}`}
-          onPress={props.enter}
-        />
-      </If>
+      </View>
     </View>
   );
 }

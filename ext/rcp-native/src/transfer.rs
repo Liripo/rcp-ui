@@ -10,8 +10,11 @@ static PROGRESS: Mutex<String> = Mutex::new(String::new());
 pub fn progress() -> String {
     PROGRESS.lock().unwrap().clone()
 }
+pub(super) fn report(detail: String) {
+    *PROGRESS.lock().unwrap() = detail;
+}
 
-fn run(pane: &Pane, source: &str, dest: &str, folder: bool) -> Result<(), String> {
+pub(super) fn rex_copy(pane: &Pane, source: &str, dest: &str, folder: bool) -> Result<(), String> {
     let mut cmd = rex(&pane.server);
     cmd.args(["cp", "-s", &pane.session, "--progress"]);
     if folder {
@@ -100,7 +103,7 @@ fn literal(path: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn publish(source: &Path, dest: &Path) -> std::io::Result<()> {
+pub(super) fn rename_no_replace(source: &Path, dest: &Path) -> std::io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let src = CString::new(source.as_os_str().as_bytes())?;
     let dst = CString::new(dest.as_os_str().as_bytes())?;
@@ -113,7 +116,7 @@ fn publish(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn publish(source: &Path, dest: &Path) -> std::io::Result<()> {
+pub(super) fn rename_no_replace(source: &Path, dest: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -134,6 +137,7 @@ fn publish(source: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
 pub fn copy(
     pane: &Pane,
     upload: bool,
@@ -142,6 +146,28 @@ pub fn copy(
     name: &str,
     folder: bool,
     existing: &str,
+) -> Result<(), String> {
+    copy_with_control(
+        pane,
+        upload,
+        local,
+        directory,
+        name,
+        folder,
+        existing,
+        &super::transfer_control::Gate::new(),
+    )
+}
+
+pub fn copy_with_control(
+    pane: &Pane,
+    upload: bool,
+    local: &str,
+    directory: &str,
+    name: &str,
+    folder: bool,
+    existing: &str,
+    gate: &super::transfer_control::Gate,
 ) -> Result<(), String> {
     PROGRESS.lock().unwrap().clear();
     let local = Path::new(local);
@@ -163,7 +189,10 @@ pub fn copy(
         {
             return Err("同名项已存在或无法确认，已跳过上传".into());
         }
-        return run(
+        if super::sftp::copy(&pane.server, true, local, &remote, folder, gate)? {
+            return Ok(());
+        }
+        return rex_copy(
             pane,
             local.to_str().ok_or("路径编码无效")?,
             &format!(":{remote}"),
@@ -180,14 +209,19 @@ pub fn copy(
         .tempdir_in(parent)
         .map_err(|e| e.to_string())?;
     let staged = staging.path().join("payload");
-    run(
-        pane,
-        &format!(":{}", literal(&remote)),
-        staged.to_str().ok_or("路径编码无效")?,
-        folder,
-    )?;
+    if !super::sftp::copy(&pane.server, false, &staged, &remote, folder, gate)? {
+        rex_copy(
+            pane,
+            &format!(":{}", literal(&remote)),
+            staged.to_str().ok_or("路径编码无效")?,
+            folder,
+        )?;
+    }
+    super::connection::RUNTIME
+        .block_on(gate.checkpoint())
+        .map_err(|e| e.to_string())?;
     let saved = if existing.is_empty() {
-        publish(&staged, dest)
+        rename_no_replace(&staged, dest)
     } else {
         if folder || super::picker::stamp(dest)? != existing {
             return Err("目标文件在选择后已改变，已保留现有文件".into());
@@ -212,7 +246,7 @@ mod tests {
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::write(&a, "new").unwrap();
         std::fs::write(&b, "old").unwrap();
-        assert!(publish(&a, &b).is_err());
+        assert!(rename_no_replace(&a, &b).is_err());
         assert_eq!(std::fs::read_to_string(b).unwrap(), "old");
     }
 }

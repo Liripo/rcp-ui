@@ -1,6 +1,11 @@
 shadcn-nsh
 Copyright (c) 2026 Aning (MIT License, see LICENSE)
 
+Source: https://github.com/aningdev/shadcn-nsh
+Context menu and tooltip sources: packages/ui/context-menu.tsx and
+packages/ui/tooltip.tsx at
+537c398be57222ad81175fd213525ddbdbf96afb.
+
 This project adapts the shared UI layer of NSH (Native Shell):
 
   Source:   https://github.com/longbridge/nsh

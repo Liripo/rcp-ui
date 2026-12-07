@@ -35,6 +35,26 @@ export function parentPath(path: string): string {
   ).replace(/\//g, "\\");
 }
 
+export function directorySegments(path: string): { name: string; path: string }[] {
+  if (!path) return [];
+  const parents: string[] = [];
+  const seen = new Set<string>();
+  const normalized = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
+  let current = path;
+  while (current) {
+    const parent = parentPath(current);
+    const key = normalized(parent);
+    if (key === normalized(current) || seen.has(key)) break;
+    parents.push(parent);
+    seen.add(key);
+    current = parent;
+  }
+  return [...parents.reverse(), path].map((value, index) => ({
+    name: index === 0 ? value : value.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || value,
+    path: value,
+  }));
+}
+
 function join(directory: string, name: string) {
   const sep =
     directory.includes("\\") && !directory.startsWith("/") ? "\\" : "/";
@@ -52,11 +72,14 @@ type Request = {
   folder: boolean;
   existing: string;
 };
+type RenameTarget = { pane: Pane; directory: string; entry: Entry };
 export type Job = Request & {
   id: number;
   state: "等待中" | "传输中" | "已完成" | "失败";
   detail: string;
 };
+type TransferPhase = "unavailable" | "running" | "pausing" | "paused";
+export type ActiveTransfer = { id: number; phase: TransferPhase };
 
 export function createPanel() {
   const pane = signal<Pane | null>(null);
@@ -65,6 +88,10 @@ export function createPanel() {
   const loading = signal(false);
   const notice = signal("");
   const picking = signal(false);
+  const renameTarget = signal<RenameTarget | null>(null);
+  const renameName = signal("");
+  const renameError = signal("");
+  const renaming = signal(false);
   const downloads = signal(Rex.startDirectory(""));
   let initialHistory = true;
   void Storage.getItem("downloadDirectory")
@@ -73,11 +100,11 @@ export function createPanel() {
     })
     .catch(() => {});
   const jobs = signal<Job[]>([]);
+  const activeTransfer = signal<ActiveTransfer | null>(null);
   const shortcutReady = signal(false);
   const enabling = signal(false);
   let generation = 0;
   let draining = false;
-  let nextId = 1;
   let retryPath = "";
 
   async function load(target: Pane, path: string, connecting = false) {
@@ -135,7 +162,9 @@ export function createPanel() {
         const job = jobs().find((item) => item.state === "等待中");
         if (!job) break;
         updateJob(job.id, { state: "传输中" });
+        activeTransfer.set({ id: job.id, phase: "unavailable" });
         const timer = setInterval(() => {
+          void refreshTransferState(job.id);
           const detail = Rex.progress();
           if (
             detail &&
@@ -145,6 +174,7 @@ export function createPanel() {
         }, 240);
         try {
           await Rex.copy(
+            job.id,
             job.pane,
             job.upload,
             job.local,
@@ -165,6 +195,7 @@ export function createPanel() {
           updateJob(job.id, { state: "失败", detail: message(error) });
         } finally {
           clearInterval(timer);
+          activeTransfer.set(null);
         }
       }
     } finally {
@@ -174,14 +205,30 @@ export function createPanel() {
   function enqueue(request: Request) {
     jobs.update((items) => [
       ...items,
-      { ...request, id: nextId++, state: "等待中", detail: "" },
+      { ...request, id: Rex.nextTransferId(), state: "等待中", detail: "" },
     ]);
     void drain();
   }
-  async function pickTransfer(upload: boolean, folder: boolean) {
+  async function refreshTransferState(id: number) {
+    const raw = await Rex.transferState(id);
+    const phase: TransferPhase = raw === "running" || raw === "pausing" || raw === "paused" ? raw : "unavailable";
+    if (activeTransfer()?.id === id && activeTransfer()?.phase !== phase)
+      activeTransfer.set({ id, phase });
+  }
+  async function toggleTransferPause(id: number) {
+    const active = activeTransfer();
+    if (!active || active.id !== id || active.phase === "unavailable") return;
+    const paused = active.phase === "running";
+    const accepted = await Rex.setTransferPaused(id, paused);
+    if (activeTransfer()?.id !== id) return;
+    if (accepted)
+      activeTransfer.set({ id, phase: paused ? "pausing" : "running" });
+    else await refreshTransferState(id);
+  }
+  async function pickTransfer(upload: boolean, folder: boolean, item = selected()) {
     const target = pane(),
       dir = directory(),
-      entry = selected();
+      entry = item;
     if (!target || !dir || picking() || (!upload && !entry)) return;
     picking.set(true);
     const key = upload ? "uploadDirectory" : "downloadDirectory";
@@ -240,6 +287,39 @@ export function createPanel() {
     const dir = directory();
     if (dir && !entry.file) browse(join(dir.path, entry.name));
   }
+  function beginRename(entry: Entry) {
+    const target = pane(), dir = directory();
+    if (!target || !dir || renaming() || picking()) return;
+    renameTarget.set({pane: target, directory: dir.path, entry});
+    renameName.set(entry.name);
+    renameError.set("");
+  }
+  function cancelRename() {
+    if (!renaming()) renameTarget.set(null);
+  }
+  async function confirmRename() {
+    const target = renameTarget(), name = renameName();
+    if (!target || renaming()) return;
+    if (!name || name === "." || name === ".." || /[/\\\x00-\x1f]/.test(name)) {
+      renameError.set("名称不能为空，也不能包含路径分隔符或控制字符");
+      return;
+    }
+    if (name === target.entry.name) { cancelRename(); return; }
+    renaming.set(true);
+    renameError.set("");
+    try {
+      await Rex.rename(target.pane, target.directory, target.entry.name, name);
+      renameTarget.set(null);
+      if (pane() === target.pane && directory()?.path === target.directory) {
+        await load(target.pane, target.directory);
+        selected.set(directory()?.entries.find(entry => entry.name === name) ?? null);
+      }
+    } catch (error) {
+      renameError.set(message(error));
+    } finally {
+      renaming.set(false);
+    }
+  }
   return {
     pane,
     directory,
@@ -248,14 +328,23 @@ export function createPanel() {
     notice,
     downloads,
     jobs,
+    activeTransfer,
+    toggleTransferPause,
     shortcutReady,
     enabling,
     open,
     browse,
     retry,
     picking,
+    renameTarget,
+    renameName,
+    renameError,
+    renaming,
+    beginRename,
+    cancelRename,
+    confirmRename,
     upload: (folder: boolean) => pickTransfer(true, folder),
-    download: () => pickTransfer(false, !selected()?.file),
+    download: (entry = selected()) => pickTransfer(false, !entry?.file, entry),
     enable,
     enter,
     clearFinished: () =>

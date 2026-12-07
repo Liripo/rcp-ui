@@ -1,45 +1,74 @@
-name: Desktop installers
+name: Desktop checks and packages
+
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to build for a release
+        required: true
+        type: string
+  workflow_dispatch:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: desktop-build-${{ github.workflow }}-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  build:
+  desktop:
+    name: ${{ matrix.platform }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            target: macos-arm64
-            extension: pkg
-          - runner: windows-2022
-            target: windows-x64
+          - platform: windows-x64
+            runner: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            arch: x64
             extension: exe
+          - platform: macos-arm64
+            runner: macos-15
+            rust_target: aarch64-apple-darwin
+            arch: arm64
+            extension: dmg
+          - platform: macos-x64
+            runner: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            arch: x86_64
+            extension: dmg
     runs-on: ${{ matrix.runner }}
     env:
       NSH_VERSION: v0.8.0
       RUST_MIN_STACK: '268435456'
+      CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.0
-      - name: Check release tag
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version=$(node -p "require('./nsh.json').version")
-          test "$GITHUB_REF_NAME" = "v$version"
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.platform }}
+          workspaces: ext/rcp-native -> target
+      - name: Check release scripts
+        run: node --test tests/release/release.test.mjs
       - name: Install NSH on macOS
         if: runner.os == 'macOS'
         run: |
-          curl -fsSLo "$RUNNER_TEMP/install-nsh.sh" https://raw.githubusercontent.com/longbridge/nsh/v0.8.0/website/public/install.sh
+          curl -fsSLo "$RUNNER_TEMP/install-nsh.sh" "https://raw.githubusercontent.com/longbridge/nsh/$NSH_VERSION/website/public/install.sh"
           sh "$RUNNER_TEMP/install-nsh.sh"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "DYLD_FALLBACK_LIBRARY_PATH=$(rustc --print sysroot)/lib" >> "$GITHUB_ENV"
@@ -48,7 +77,7 @@ jobs:
         shell: pwsh
         run: |
           $script = Join-Path $env:RUNNER_TEMP 'install-nsh.ps1'
-          Invoke-WebRequest https://raw.githubusercontent.com/longbridge/nsh/v0.8.0/website/public/install.ps1 -OutFile $script
+          Invoke-WebRequest "https://raw.githubusercontent.com/longbridge/nsh/$env:NSH_VERSION/website/public/install.ps1" -OutFile $script
           & $script
           "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
           if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
@@ -64,31 +93,13 @@ jobs:
           nsh test
       - name: Package macOS
         if: runner.os == 'macOS'
-        run: ./release/macos.sh arm64
+        run: ./release/macos.sh ${{ matrix.arch }}
       - name: Package Windows
         if: runner.os == 'Windows'
         run: ./release/windows.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: rcp-ui-${{ matrix.platform }}
           path: dist/rcp-ui-*.${{ matrix.extension }}
           if-no-files-found: error
-
-  release:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: packages
-          merge-multiple: true
-      - name: Publish both installers and checksums
-        env:
-          GH_TOKEN: ${{ github.token }}
-        working-directory: packages
-        run: |
-          sha256sum *.pkg *.exe > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.pkg *.exe SHA256SUMS
+          retention-days: 14

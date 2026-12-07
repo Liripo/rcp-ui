@@ -1,0 +1,106 @@
+name: Desktop release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish (for example v0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate release version
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      commit: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check tag and application version
+        id: version
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: node .github/scripts/check-release-version.mjs
+      - name: Pin the source commit for every platform
+        id: commit
+        shell: pwsh
+        run: |
+          "sha=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+  build:
+    name: Build all platforms
+    needs: prepare
+    uses: ./.github/workflows/desktop.yml
+    with:
+      ref: ${{ needs.prepare.outputs.commit }}
+
+  publish:
+    name: Publish complete release
+    needs: [prepare, build]
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check installer collection
+        run: node --test tests/release/release.test.mjs
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rcp-ui-*
+          path: ${{ runner.temp }}/rcp-ui-packages
+      - name: Collect Windows and macOS installers and SHA-256 checksums
+        env:
+          RELEASE_PACKAGES: ${{ runner.temp }}/rcp-ui-packages
+          RELEASE_ASSETS: ${{ runner.temp }}/rcp-ui-release
+        run: node .github/scripts/prepare-release-assets.mjs
+      - name: Upload installers and publish
+        shell: pwsh
+        env:
+          RELEASE_ASSETS: ${{ runner.temp }}/rcp-ui-release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $draft = gh release view $env:RELEASE_TAG --json isDraft --jq '.isDraft' 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($draft.Trim() -ne 'true') { throw 'This version is already published. Use a new version tag.' }
+          } else {
+            $create = @('release', 'create', $env:RELEASE_TAG, '--verify-tag', '--draft', '--title', "RCP UI $env:RELEASE_TAG", '--generate-notes')
+            if ($env:RELEASE_PRERELEASE -eq 'true') { $create += '--prerelease' }
+            & gh @create
+            if ($LASTEXITCODE -ne 0) { throw 'Unable to create the draft release' }
+          }
+          $assets = @(Get-ChildItem -LiteralPath $env:RELEASE_ASSETS -File | ForEach-Object { $_.FullName })
+          & gh release upload $env:RELEASE_TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Installer upload failed; release remains a draft' }
+          & gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the release' }
