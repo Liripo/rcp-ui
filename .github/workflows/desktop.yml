@@ -1,0 +1,94 @@
+name: Desktop installers
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: macos-arm64
+            extension: pkg
+          - runner: windows-2022
+            target: windows-x64
+            extension: exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      NSH_VERSION: v0.8.0
+      RUST_MIN_STACK: '268435456'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+      - name: Check release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(node -p "require('./nsh.json').version")
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Install NSH on macOS
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install-nsh.sh" https://raw.githubusercontent.com/longbridge/nsh/v0.8.0/website/public/install.sh
+          sh "$RUNNER_TEMP/install-nsh.sh"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$(rustc --print sysroot)/lib" >> "$GITHUB_ENV"
+      - name: Install NSH and Inno Setup on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'install-nsh.ps1'
+          Invoke-WebRequest https://raw.githubusercontent.com/longbridge/nsh/v0.8.0/website/public/install.ps1 -OutFile $script
+          & $script
+          "$env:LOCALAPPDATA\nsh\bin" >> $env:GITHUB_PATH
+          if (!(Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+      - name: Check, bundle and test
+        shell: bash
+        run: |
+          nsh --version
+          nsh check
+          nsh build
+          nsh test
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: ./release/macos.sh arm64
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        run: ./release/windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/rcp-ui-*.${{ matrix.extension }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: packages
+          merge-multiple: true
+      - name: Publish both installers and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: packages
+        run: |
+          sha256sum *.pkg *.exe > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.pkg *.exe SHA256SUMS
