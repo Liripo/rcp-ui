@@ -202,14 +202,15 @@ mod tests {
             command
         };
         super::super::configure_process(command.as_std_mut());
-        let process = LuaProcess::spawn(&mut command).unwrap();
-        let process_id = process.child.id();
-        RUNTIME.block_on(async {
+        let process_id = RUNTIME.block_on(async {
+            let process = LuaProcess::spawn(&mut command).unwrap();
+            let process_id = process.child.id();
             *BOUND.lock().await = Some(BoundTerminal {
                 pane: first.clone(),
                 process: Some(process),
                 retry_at: Instant::now(),
             });
+            process_id
         });
 
         bind(Some(&second));
