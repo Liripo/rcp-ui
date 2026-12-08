@@ -263,6 +263,9 @@ fn rex_directory(
     prefix: &str,
     files: bool,
 ) -> Result<RexDirectory, String> {
+    if let Some(reply) = terminal_session::query(pane, path, prefix, files) {
+        return reply.checked();
+    }
     let args = serde_json::json!({"files":files,"path":path,"prefix":prefix}).to_string();
     let bytes = output(rex(&pane.server).args([
         "block",
@@ -280,11 +283,7 @@ fn rex_directory(
 }
 
 fn terminal_path(pane: &Pane) -> Result<String, String> {
-    let path = match terminal_session::query(pane) {
-        Some(reply) => reply.checked()?,
-        None => rex_directory(pane, "", "/", false)?,
-    }
-    .path;
+    let path = rex_directory(pane, "", "/", false)?.path;
     if path.is_empty() {
         return Err(tr!("native.missingTerminalDirectory"));
     }
@@ -360,6 +359,14 @@ async fn worker<T: Send + 'static>(
 #[module]
 pub struct Rex;
 
+/// The saved key and whether the shortcut targets this app.
+#[derive(JsObject)]
+pub struct ShortcutState {
+    pub key: Option<String>,
+    pub configured: bool,
+    pub update_error: Option<String>,
+}
+
 #[module]
 impl Rex {
     /// Sets the language for native dialogs and diagnostics.
@@ -367,11 +374,39 @@ impl Rex {
         language::select(&language);
     }
 
+    /// Shows the macOS Dock icon while the file panel is open and hides it in the tray.
+    pub fn set_dock_icon_visible(visible: bool, cx: &mut ModuleCx) {
+        #[cfg(target_os = "macos")]
+        drop(cx.run_on_main_thread(move || {
+            use objc2::MainThreadMarker;
+            use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+
+            let Some(main_thread) = MainThreadMarker::new() else {
+                return;
+            };
+            let app = NSApplication::sharedApplication(main_thread);
+            let current = app.activationPolicy();
+            let policy = if visible {
+                NSApplicationActivationPolicy::Regular
+            } else {
+                NSApplicationActivationPolicy::Accessory
+            };
+            if current != NSApplicationActivationPolicy::Prohibited && current != policy {
+                app.setActivationPolicy(policy);
+            }
+        }));
+        #[cfg(not(target_os = "macos"))]
+        let _ = (visible, cx);
+    }
+
     /// Closes the app's shared connections at shutdown.
-    pub fn disconnect() {
-        transfer_control::cancel_active();
-        terminal_session::bind(None);
-        connection::close();
+    pub async fn disconnect() {
+        let _ = blocking(|| {
+            transfer_control::cancel_active();
+            terminal_session::bind(None);
+            connection::close();
+        })
+        .await;
     }
     /// Verifies the launch context before connecting to its server.
     pub async fn connect(pane: Pane) -> Result<Directory, String> {
@@ -494,8 +529,8 @@ impl Rex {
     pub async fn enable_shortcut() -> Result<(), String> {
         worker(shortcut::install).await
     }
-    /// Reads the saved Rex shortcut, or null when the user manages its Lua script.
-    pub async fn current_shortcut() -> Result<Option<String>, String> {
+    /// Reads the saved Rex shortcut and whether it is configured for this app.
+    pub async fn current_shortcut() -> Result<ShortcutState, String> {
         worker(shortcut::current).await
     }
     /// Changes the bundled Rex shortcut and reloads it in the local Rex server.

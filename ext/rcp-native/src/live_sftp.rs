@@ -40,7 +40,7 @@ fn remote_connections_close_after_abrupt_exit() {
         );
         super::terminal_session::bind(Some(&pane));
         listing(&pane, "", "").unwrap();
-        assert!(super::terminal_session::query(&pane).is_some());
+        assert!(super::terminal_session::query(&pane, "", "/", false).is_some());
         std::fs::write(ready, []).unwrap();
         loop {
             thread::park();

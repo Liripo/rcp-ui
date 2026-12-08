@@ -187,6 +187,8 @@ function Panel(props: {
                 current={panel.shortcut()}
                 readError={panel.shortcutReadError()}
                 busy={panel.enabling()}
+                shortcutMissing={panel.shortcutConfigured() === false}
+                refreshShortcut={panel.readShortcut}
                 applyShortcut={panel.saveShortcut}
                 conflictPolicy={panel.transfers.policy()}
                 applyConflictPolicy={panel.transfers.selectPolicy}
@@ -322,23 +324,18 @@ function Panel(props: {
                 <Text class="text-base text-foreground">
                   {panel.pane() ? t("panel.waiting") : t("panel.openFromRex")}
                 </Text>
-                <If when={panel.shortcut()}>
+                <If when={panel.shortcutConfigured() ? panel.shortcut() : null}>
                   {(key) => (
                     <Text class="text-sm text-muted-foreground">
                       {t("panel.openShortcut", { shortcut: shortcutLabel(key()) })}
                     </Text>
                   )}
                 </If>
-                <If when={!panel.pane()}>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    busy={panel.enabling()}
-                    disabled={panel.shortcutReady() || (panel.shortcut() === undefined && !panel.shortcutReadError())}
-                    onPress={() => void panel.enable()}
-                  >
-                    {panel.shortcutReady() ? t("panel.shortcutEnabled") : t("panel.enableShortcut")}
-                  </Button>
+                <If when={panel.shortcut() === null && !panel.pane()}>
+                  <Text class="text-sm text-muted-foreground">{t("panel.openConfiguredShortcut")}</Text>
+                </If>
+                <If when={panel.shortcutConfigured() === false && !panel.pane()}>
+                  <Text class="text-sm text-muted-foreground">{t("panel.shortcutSetupHint")}</Text>
                 </If>
               </View>
             }
@@ -534,15 +531,28 @@ mount(() => {
   const panel = createPanel();
   const appearance = createAppearance();
   const closeBehavior = createCloseBehavior();
-  const showMain = () => Window.get("main")?.focus();
+  const development = Rex.isDevelopment();
+  Application.setQuitMode("explicit");
+  function showMain() {
+    Rex.setDockIconVisible(true);
+    Window.get("main")?.focus();
+  }
+  function quitApp() {
+    Window.get("settings")?.close();
+    Window.get("main")?.close();
+    Tray.set(null);
+    Application.quit();
+  }
+
   async function closeMain() {
     await closeBehavior.loaded;
     if (closeBehavior.mode() === "quit") {
-      Application.quit();
+      quitApp();
       return;
     }
     Window.get("settings")?.close();
     Window.get("main")?.hide();
+    Rex.setDockIconVisible(false);
   }
 
   effect(() => {
@@ -551,7 +561,7 @@ mount(() => {
       tooltip: "RCP UI",
       menu: [
         { label: t("panel.openPanel"), onSelect: showMain },
-        { label: t("settings.quit"), onSelect: () => Application.quit() },
+        { label: t("settings.quit"), onSelect: quitApp },
       ],
     } : null);
   });
@@ -563,7 +573,8 @@ mount(() => {
   };
   const stopOpen = UrlScheme.on("open", ({ url }) => openLink(url));
   const stopReopen = Application.on("reopen", showMain);
-  const timer = Rex.isDevelopment()
+  const stopQuitRequest = Application.on("quitRequest", quitApp);
+  const timer = development
     ? setInterval(() => {
         const url = Rex.developmentLink();
         if (url) openLink(url);
@@ -572,12 +583,13 @@ mount(() => {
   const stopQuit = Application.on("quit", () => {
     clearInterval(timer);
     Rex.closeDevelopment();
-    Rex.disconnect();
+    return Rex.disconnect();
   });
   cleanup(() => {
     clearInterval(timer);
     stopOpen();
     stopReopen();
+    stopQuitRequest();
     stopQuit();
   });
   return (

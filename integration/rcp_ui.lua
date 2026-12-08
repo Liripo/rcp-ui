@@ -6,17 +6,40 @@ local function encode(s)
   end))
 end
 
+local function read(path)
+  local file = io.open(path, "rb")
+  if not file then return nil end
+  local contents = file:read("*a")
+  file:close()
+  return contents
+end
+
+local function active_inbox(root)
+  local name = read(root .. "/active")
+  if not name or not name:match("^%d+%-%d+$") then return nil end
+  local inbox = root .. "/" .. name
+  local heartbeat = tonumber(read(inbox .. "/ready"))
+  -- Rust refreshes the heartbeat every two seconds while the dev window runs.
+  if heartbeat and math.abs(os.time() - heartbeat) <= 6 then return inbox end
+end
+
 rex.action{
   name = "rcp_ui",
   title = "RCP UI · 打开文件面板",
   run = function(ctx)
+    if not ctx.server or ctx.server == "" then
+      error("请在远端 Rex 终端中使用此快捷键", 0)
+    end
     assert(ctx.session_id and ctx.block_id, "请先选择 Rex 终端面板")
     local url = "rcp-ui://browse?server=" .. encode(ctx.server or "")
       .. "&session=" .. encode(ctx.session_id) .. "&block=" .. encode(ctx.block_id)
-    if launch.inbox then
-      local pending = launch.inbox .. "/pending"
+    if launch.inbox_root or launch.inbox then
+      local unavailable = "开发窗口未运行，请先启动 nsh run"
+      local inbox = launch.inbox_root and active_inbox(launch.inbox_root) or launch.inbox
+      assert(inbox, unavailable)
+      local pending = inbox .. "/pending"
       local staging = pending .. ".tmp"
-      local file = assert(io.open(staging, "wb"), "开发窗口已退出，请在新的 RCP UI 窗口重新启用快捷键")
+      local file = assert(io.open(staging, "wb"), unavailable)
       assert(file:write(url))
       assert(file:close())
       os.remove(pending)

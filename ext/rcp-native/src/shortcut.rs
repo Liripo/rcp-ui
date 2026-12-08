@@ -1,4 +1,4 @@
-use crate::language::tr;
+use crate::{ShortcutState, language::tr};
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -6,16 +6,79 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 
 const BINDINGS: &str = include_str!("../../../integration/rcp_ui.lua");
+const DEV_INBOX_BINDINGS: &str = include_str!("../../../integration/rcp_ui.dev-inbox.lua");
+const RELEASE_BINDINGS: &str = include_str!("../../../integration/rcp_ui.v0.1.0.lua");
 const LEGACY_BINDINGS: &str = include_str!("../../../integration/rcp_ui.legacy.lua");
 const MARKER: &str = "require(\"rcp_ui\") -- Liripo/rcp-ui";
 const DEFAULT_SHORTCUT: &str = "ctrl+shift+j";
 const SHORTCUT_FIELD: &str = "  shortcut = ";
 static CONFIG_UPDATE: Mutex<()> = Mutex::new(());
-static DEV_INBOX: Mutex<Option<PathBuf>> = Mutex::new(None);
+static DEV_INBOX: Mutex<Option<DevelopmentInbox>> = Mutex::new(None);
+
+fn development_inbox_root() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.nsh/shortcut-inbox"
+    ))
+}
+
+struct DevelopmentInbox {
+    path: PathBuf,
+    next_heartbeat: Instant,
+}
+
+impl DevelopmentInbox {
+    fn start(root: &Path, port: u16) -> Result<Self, String> {
+        let path = root.join(format!("{port}-{}", std::process::id()));
+        let mut inbox = Self {
+            path,
+            next_heartbeat: Instant::now(),
+        };
+        inbox.remove_files();
+        fs::create_dir_all(&inbox.path).map_err(|e| e.to_string())?;
+        inbox.refresh_heartbeat()?;
+        inbox.select(root)?;
+        Ok(inbox)
+    }
+
+    fn refresh_heartbeat(&mut self) -> Result<(), String> {
+        let now = Instant::now();
+        if now >= self.next_heartbeat {
+            self.next_heartbeat = now + Duration::from_secs(2);
+            let epoch = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?;
+            write_atomic(&self.path.join("ready"), &epoch.as_secs().to_string())?;
+        }
+        Ok(())
+    }
+
+    fn select(&self, root: &Path) -> Result<(), String> {
+        let name = self
+            .path
+            .file_name()
+            .expect("development inbox has a directory name");
+        write_atomic(&root.join("active"), &name.to_string_lossy())
+    }
+
+    fn remove_files(&self) {
+        for file in ["pending", "pending.tmp", "reading", "ready"] {
+            let _ = fs::remove_file(self.path.join(file));
+        }
+    }
+}
+
+impl Drop for DevelopmentInbox {
+    fn drop(&mut self) {
+        self.remove_files();
+        let _ = fs::remove_dir(&self.path);
+    }
+}
 
 fn development_port(args: impl IntoIterator<Item = String>) -> Option<u16> {
     let mut args = args.into_iter();
@@ -42,27 +105,25 @@ pub fn is_development() -> bool {
     development_port(env::args()).is_some()
 }
 
-fn development_inbox() -> Result<Option<PathBuf>, String> {
+fn development_inbox(select: bool) -> Result<Option<PathBuf>, String> {
     let Some(port) = development_port(env::args()) else {
         return Ok(None);
     };
-    let mut inbox = DEV_INBOX.lock().unwrap();
-    if inbox.is_none() {
-        // Keep the address across the native host restarts of one dev session.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.nsh/shortcut-inbox")
-            .join(port.to_string());
-        fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-        for file in ["pending", "pending.tmp", "reading"] {
-            let _ = fs::remove_file(path.join(file));
+    let root = development_inbox_root();
+    let mut state = DEV_INBOX.lock().unwrap();
+    if let Some(inbox) = state.as_mut() {
+        inbox.refresh_heartbeat()?;
+        if select {
+            inbox.select(root)?;
         }
-        *inbox = Some(path);
+        return Ok(Some(inbox.path.clone()));
     }
-    Ok(inbox.clone())
+    let inbox = state.insert(DevelopmentInbox::start(root, port)?);
+    Ok(Some(inbox.path.clone()))
 }
 
 pub fn take_development_link() -> Option<String> {
-    let inbox = development_inbox().ok()??;
+    let inbox = development_inbox(false).ok()??;
     take_link(&inbox).ok().flatten()
 }
 
@@ -79,12 +140,7 @@ fn take_link(inbox: &Path) -> std::io::Result<Option<String>> {
 }
 
 pub fn close_development() {
-    if let Some(path) = DEV_INBOX.lock().unwrap().take() {
-        for file in ["pending", "pending.tmp", "reading"] {
-            let _ = fs::remove_file(path.join(file));
-        }
-        let _ = fs::remove_dir(path);
-    }
+    drop(DEV_INBOX.lock().unwrap().take());
 }
 
 fn lua_string(value: &str) -> String {
@@ -138,10 +194,17 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 
 fn stock_module(contents: &str) -> bool {
     let contents = contents.replace("\r\n", "\n");
-    let bindings = BINDINGS.replace("\r\n", "\n");
-    contents == bindings
-        || contents == LEGACY_BINDINGS.replace("\r\n", "\n")
-        || contents == bindings.replace("launch.shortcut or ", "")
+    [
+        BINDINGS,
+        DEV_INBOX_BINDINGS,
+        RELEASE_BINDINGS,
+        LEGACY_BINDINGS,
+    ]
+    .into_iter()
+    .any(|stock| {
+        let stock = stock.replace("\r\n", "\n");
+        contents == stock || contents == stock.replace("launch.shortcut or ", "")
+    })
 }
 
 fn config_dir(path: &Path) -> Result<&Path, String> {
@@ -167,18 +230,81 @@ fn saved_shortcut(launch: &str) -> Result<String, String> {
     Ok(DEFAULT_SHORTCUT.into())
 }
 
-pub fn current() -> Result<Option<String>, String> {
+pub fn current() -> Result<ShortcutState, String> {
     let _guard = CONFIG_UPDATE.lock().unwrap();
-    current_at(&config_path()?)
+    let path = config_path()?;
+    let mut state = current_at(&path, is_development().then(development_inbox_root))?;
+    if state.configured && state.key.is_some() {
+        let module = read(&config_dir(&path)?.join("rcp_ui.lua"))?;
+        if module.is_some_and(|module| {
+            stock_module(&module) && module.replace("\r\n", "\n") != BINDINGS.replace("\r\n", "\n")
+        }) {
+            state.update_error = (|| {
+                let inbox = development_inbox(false)?;
+                configure(&path, inbox.as_deref(), None, || validate_and_reload(&path))
+            })()
+            .err();
+        }
+    }
+    Ok(state)
 }
 
-fn current_at(path: &Path) -> Result<Option<String>, String> {
+fn current_at(path: &Path, development_root: Option<&Path>) -> Result<ShortcutState, String> {
     let dir = config_dir(path)?;
-    if read(&dir.join("rcp_ui.lua"))?.is_some_and(|module| !stock_module(&module)) {
-        return Ok(None);
+    let module = read(&dir.join("rcp_ui.lua"))?;
+    if module
+        .as_deref()
+        .is_some_and(|module| !stock_module(module))
+    {
+        return Ok(ShortcutState {
+            key: None,
+            configured: true,
+            update_error: None,
+        });
     }
-    let launch = read(&dir.join("rcp_ui_launch.lua"))?.unwrap_or_default();
-    saved_shortcut(&launch).map(Some)
+    let launch = read(&dir.join("rcp_ui_launch.lua"))?;
+    let loads_shortcut = read(path)?.is_some_and(|init| {
+        init.lines().any(|line| {
+            let statement = line.split_once("--").map_or(line, |(code, _)| code);
+            matches!(
+                statement.trim().trim_end_matches(';'),
+                "require(\"rcp_ui\")" | "require('rcp_ui')"
+            )
+        })
+    });
+    let configured = loads_shortcut
+        && module.as_deref().is_some_and(|module| {
+            if !module.contains("rcp_ui_launch") {
+                return development_root.is_none();
+            }
+            launch
+                .as_deref()
+                .is_some_and(|launch| launch_targets(launch, development_root))
+        });
+    let key = saved_shortcut(launch.as_deref().unwrap_or_default())?;
+    Ok(ShortcutState {
+        key: Some(key),
+        configured,
+        update_error: None,
+    })
+}
+
+fn launch_targets(launch: &str, development_root: Option<&Path>) -> bool {
+    let Some(body) = launch.trim().strip_prefix("return") else {
+        return false;
+    };
+    if !body.trim_start().starts_with('{') || !body.ends_with('}') {
+        return false;
+    }
+    let fields = || launch.lines().filter_map(|line| line.split_once('='));
+    if let Some(root) = development_root {
+        let expected = lua_string(&root.to_string_lossy());
+        fields().any(|(name, value)| {
+            name.trim() == "inbox_root" && value.trim().trim_end_matches(',') == expected
+        })
+    } else {
+        !fields().any(|(name, _)| matches!(name.trim(), "inbox" | "inbox_root"))
+    }
 }
 
 fn shortcut_literal(key: &str) -> Result<String, String> {
@@ -216,8 +342,13 @@ fn config_changes(
 
     let mut new_launch = String::from("return {\n");
     if let Some(inbox) = inbox {
-        let path = lua_string(&inbox.to_string_lossy());
-        new_launch.push_str(&format!("  inbox = {path},\n"));
+        let (field, path) = if managed {
+            ("inbox_root", config_dir(inbox)?)
+        } else {
+            ("inbox", inbox)
+        };
+        let path = lua_string(&path.to_string_lossy());
+        new_launch.push_str(&format!("  {field} = {path},\n"));
     }
     // Preserve the saved key when switching between installed and development windows.
     let key = match key {
@@ -351,28 +482,36 @@ fn check_config(path: &Path) -> Result<(), String> {
 
 fn install_at(path: &Path, key: Option<&str>) -> Result<(), String> {
     let _guard = CONFIG_UPDATE.lock().unwrap();
-    if path.exists() {
-        check_config(path).map_err(|e| {
-            tr!(
-                "native.existingRexConfigInvalid",
-                path = path.display(),
-                error = e
-            )
-        })?;
-    }
-    let inbox = development_inbox()?;
-    let changes = config_changes(path, inbox.as_deref(), key)?;
+    let inbox = development_inbox(true)?;
+    configure(path, inbox.as_deref(), key, || validate_and_reload(path))
+}
+
+fn validate_and_reload(path: &Path) -> Result<(), String> {
+    check_config(path).map_err(|e| {
+        tr!(
+            "native.existingRexConfigInvalid",
+            path = path.display(),
+            error = e
+        )
+    })?;
+    run_config(super::rex("").args(["config", "reload", "--json"]))
+        .map_err(|e| tr!("native.rexReloadFailed", error = e))
+}
+
+fn configure(
+    path: &Path,
+    inbox: Option<&Path>,
+    key: Option<&str>,
+    validate_and_reload: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let changes = config_changes(path, inbox, key)?;
     fs::create_dir_all(config_dir(path)?).map_err(|e| e.to_string())?;
-    apply_changes(&changes, || {
-        run_config(super::rex("").args(["config", "reload", "--json"]))
-            .map_err(|e| tr!("native.rexReloadFailed", error = e))
-    })
+    apply_changes(&changes, validate_and_reload)
 }
 
 #[cfg(test)]
 fn configure_for_test(path: &Path, inbox: Option<&Path>, key: Option<&str>) {
-    let changes = config_changes(path, inbox, key).unwrap();
-    apply_changes(&changes, || Ok(())).unwrap();
+    configure(path, inbox, key, || Ok(())).unwrap();
 }
 
 #[test]
@@ -388,7 +527,9 @@ fn install_preserves_existing_configuration() {
     assert!(result.starts_with("-- my settings\n"));
     assert_eq!(result.matches(MARKER).count(), 1);
     assert_eq!(fs::read_to_string(module).unwrap(), "-- custom shortcut");
-    assert_eq!(current_at(&path).unwrap(), None);
+    let state = current_at(&path, None).unwrap();
+    assert_eq!(state.key, None);
+    assert!(state.configured);
     assert!(config_changes(&path, None, Some("ctrl+k")).is_err());
 }
 
@@ -406,9 +547,81 @@ fn stock_shortcut_upgrades_and_switches_back_to_installed_app() {
     configure_for_test(&path, None, None);
     assert!(!fs::read_to_string(launch).unwrap().contains("inbox"));
     assert_eq!(
-        current_at(&path).unwrap().as_deref(),
+        current_at(&path, None).unwrap().key.as_deref(),
         Some(DEFAULT_SHORTCUT)
     );
+}
+
+#[test]
+fn reenable_restores_deleted_shortcut_files_before_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let module = dir.path().join("rcp_ui.lua");
+    let launch = dir.path().join("rcp_ui_launch.lua");
+    configure_for_test(&path, None, Some("ctrl+k"));
+
+    for (deleted, expected_key) in [(&module, "ctrl+k"), (&launch, DEFAULT_SHORTCUT)] {
+        fs::remove_file(deleted).unwrap();
+        configure(&path, None, None, || {
+            assert!(module.is_file());
+            assert!(launch.is_file());
+            let state = current_at(&path, None)?;
+            assert_eq!(state.key.as_deref(), Some(expected_key));
+            assert!(state.configured);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap().matches(MARKER).count(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn shortcut_status_tracks_missing_files_and_the_current_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let launch = dir.path().join("rcp_ui_launch.lua");
+    assert!(!current_at(&path, None).unwrap().configured);
+
+    configure_for_test(&path, None, Some("ctrl+k"));
+    assert!(current_at(&path, None).unwrap().configured);
+    let root = dir.path().join("shortcut-inbox");
+    assert!(!current_at(&path, Some(&root)).unwrap().configured);
+
+    fs::write(&launch, "").unwrap();
+    assert!(!current_at(&path, None).unwrap().configured);
+    configure_for_test(&path, Some(&root.join("8790-1")), Some("ctrl+k"));
+    assert!(current_at(&path, Some(&root)).unwrap().configured);
+    assert!(!current_at(&path, None).unwrap().configured);
+
+    fs::write(&path, "-- The require was removed\n").unwrap();
+    assert!(!current_at(&path, Some(&root)).unwrap().configured);
+    configure_for_test(&path, Some(&root.join("8790-1")), None);
+    fs::remove_file(dir.path().join("rcp_ui.lua")).unwrap();
+    let missing = current_at(&path, Some(&root)).unwrap();
+    assert_eq!(missing.key.as_deref(), Some("ctrl+k"));
+    assert!(!missing.configured);
+}
+
+#[test]
+fn upgrading_an_existing_shortcut_preserves_its_key_and_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let module = dir.path().join("rcp_ui.lua");
+    let root = dir.path().join("shortcut-inbox");
+    let inbox = root.join("8790-1");
+    configure_for_test(&path, Some(&inbox), Some("ctrl+k"));
+    fs::write(&module, DEV_INBOX_BINDINGS).unwrap();
+
+    let previous = current_at(&path, Some(&root)).unwrap();
+    assert!(previous.configured);
+    assert_eq!(previous.key.as_deref(), Some("ctrl+k"));
+    let changes = config_changes(&path, Some(&inbox), None).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, module);
+    assert_eq!(changes[0].new, BINDINGS);
 }
 
 #[test]
@@ -416,18 +629,63 @@ fn custom_shortcut_upgrades_the_previous_module_and_survives_reenable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("init.lua");
     let module = dir.path().join("rcp_ui.lua");
-    fs::write(&module, BINDINGS.replace("launch.shortcut or ", "")).unwrap();
+    fs::write(&module, RELEASE_BINDINGS.replace("launch.shortcut or ", "")).unwrap();
     configure_for_test(&path, None, Some("Ctrl+Alt+[KeyK]"));
     assert_eq!(fs::read_to_string(module).unwrap(), BINDINGS);
     configure_for_test(&path, Some(dir.path()), None);
     assert_eq!(
-        current_at(&path).unwrap().as_deref(),
+        current_at(&path, None).unwrap().key.as_deref(),
         Some("Ctrl+Alt+[KeyK]")
     );
     configure_for_test(&path, None, Some(DEFAULT_SHORTCUT));
     assert_eq!(
-        current_at(&path).unwrap().as_deref(),
+        current_at(&path, None).unwrap().key.as_deref(),
         Some(DEFAULT_SHORTCUT)
+    );
+}
+
+#[test]
+fn development_shortcut_keeps_one_binding_across_host_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let launch = dir.path().join("rcp_ui_launch.lua");
+    let module = dir.path().join("rcp_ui.lua");
+    let root = dir.path().join("shortcut-inbox");
+    let first = DevelopmentInbox::start(&root, 8790).unwrap();
+    let released = RELEASE_BINDINGS.replace("\r\n", "\n").replace("\n", "\r\n");
+    fs::write(&module, released).unwrap();
+    fs::write(
+        &launch,
+        "return {\n  inbox = \"old\",\n  shortcut = \"ctrl+k\",\n}\n",
+    )
+    .unwrap();
+
+    configure_for_test(&path, Some(&first.path), None);
+    assert_eq!(fs::read_to_string(&module).unwrap(), BINDINGS);
+    let saved = fs::read_to_string(&launch).unwrap();
+    assert!(saved.contains(&format!(
+        "inbox_root = {}",
+        lua_string(&root.to_string_lossy())
+    )));
+    let state = current_at(&path, Some(&root)).unwrap();
+    assert_eq!(state.key.as_deref(), Some("ctrl+k"));
+    assert!(state.configured);
+    assert!(!current_at(&path, None).unwrap().configured);
+
+    let second = DevelopmentInbox::start(&root, 8791).unwrap();
+    let first_path = first.path.clone();
+    drop(first);
+    assert!(!first_path.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("active")).unwrap(),
+        second.path.file_name().unwrap().to_str().unwrap()
+    );
+    assert!(second.path.join("ready").is_file());
+    assert_eq!(fs::read_to_string(&launch).unwrap(), saved);
+    assert!(
+        config_changes(&path, Some(&second.path), None)
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -449,7 +707,10 @@ fn failed_reload_restores_the_previous_configuration() {
     configure_for_test(&path, None, Some("ctrl+shift+k"));
     let changes = config_changes(&path, None, Some("ctrl+k")).unwrap();
     assert!(apply_changes(&changes, reload).is_err());
-    assert_eq!(current_at(&path).unwrap().as_deref(), Some("ctrl+shift+k"));
+    assert_eq!(
+        current_at(&path, None).unwrap().key.as_deref(),
+        Some("ctrl+shift+k")
+    );
 }
 
 #[test]

@@ -53,6 +53,88 @@ test("终端目录没变时单次同步不刷新列表", async () => {
   expect(visits).toEqual(["/work"]);
 });
 
+test("同一面板连续唤起时合并等待中的终端刷新", async () => {
+  const visits: string[] = [];
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    clock: {},
+    urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.isDevelopment": true,
+      "Rex.developmentLink": url,
+      "Rex.connect": listing("/work"),
+      "Rex.terminalDirectory": () => "/work",
+      "Rex.list": async (_pane: unknown, path: string) => {
+        visits.push(path);
+        if (visits.length === 1) {
+          await new Promise<void>(resolve => setTimeout(resolve, 200));
+          return listing(path, [file("intermediate.txt")]);
+        }
+        return listing(path, [file("latest.txt")]);
+      },
+    } },
+  });
+  await app.wait(150);
+  await app.waitFor("latest.txt", { timeout: 35 });
+  expect(visits).toEqual(["/work", "/work"]);
+});
+
+test("开发窗口收起后由开发收件箱重新唤起", async () => {
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    clock: {},
+    storage: { closeBehavior: "tray" },
+    modules: { "rcp-native": {
+      "Rex.isDevelopment": true,
+      "Rex.developmentLink": url,
+      "Rex.connect": listing("/work", [file("development.txt")]),
+    } },
+  });
+  const main = app.window("main");
+  expect(main.state()?.visible).toBe(true);
+  expect(app.shows("development.txt")).toBe(false);
+  await main.pressClose();
+  expect(main.state()?.visible).toBe(false);
+  await app.wait(50);
+  expect(main.state()?.visible).toBe(true);
+  await app.waitFor("development.txt");
+});
+
+test("再次唤起同一远端目录时后台刷新，终端换目录时会跟过去", async () => {
+  const visits: string[] = [];
+  let terminal = "/work";
+  let markRefreshStarted = () => {};
+  const refreshStarted = new Promise<void>(resolve => { markRefreshStarted = resolve; });
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work"),
+      "Rex.terminalDirectory": () => terminal,
+      "Rex.list": async (_pane: unknown, path: string) => {
+        visits.push(path);
+        if (path !== "/work") return listing(path, [file("other.txt")]);
+        markRefreshStarted();
+        await new Promise<void>(resolve => setTimeout(resolve, 500));
+        return listing(path, [file("sample.txt"), file("new.txt")]);
+      },
+    } },
+  });
+  await app.waitFor("sample.txt");
+  const reopen = app.openWithUrl(url);
+  await refreshStarted;
+  expect(app.shows("new.txt")).toBe(false);
+  expect(app.enabled("label:sample.txt")).toBe(true);
+  await app.press("label:sample.txt");
+  await reopen;
+  await app.waitFor("new.txt");
+  await app.waitFor("2 项 · 已选 1 项");
+  terminal = "/other";
+  await app.openWithUrl(url);
+  await app.waitFor("other.txt");
+  expect(visits).toEqual(["/work", "/other"]);
+});
+
 test("路径输入、单次终端同步与持续跟随分别工作", async () => {
   const visits: string[] = [];
   let terminalPath = "/terminal";

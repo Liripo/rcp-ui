@@ -78,6 +78,7 @@ export function pathFromInput(input: string, current: string) {
 type RenameTarget = { pane: Pane; directory: string; entry: Entry };
 type RemoveTarget = { pane: Pane; directory: string; names: string[] };
 type TerminalSync = "once" | "start" | "follow";
+type ReopenRequest = { revision: number; again: boolean };
 
 export function createPanel() {
   const pane = signal<Pane | null>(null);
@@ -120,14 +121,16 @@ export function createPanel() {
     .catch(() => {});
   const shortcut = signal<string | null | undefined>(undefined);
   const shortcutReadError = signal("");
-  const shortcutReady = signal(false);
+  const shortcutConfigured = signal<boolean | undefined>(undefined);
   const enabling = signal(false);
+  let shortcutRead = 0;
   void readShortcut();
   let generation = 0;
   let retryPath = "";
   let terminalPath = "";
   let terminalRequest = 0;
   let refreshAfterUpload = false;
+  let reopening: ReopenRequest | undefined;
   const transfers = createTransferQueue(request => {
     if (pane() !== request.pane || directory()?.path !== request.directory) return;
     if (loading()) refreshAfterUpload = true;
@@ -169,20 +172,30 @@ export function createPanel() {
   }
 
   async function readShortcut() {
+    const revision = ++shortcutRead;
+    shortcutConfigured.set(undefined);
     try {
-      shortcut.set(await Rex.currentShortcut());
+      const current = await Rex.currentShortcut();
+      if (revision !== shortcutRead) return;
+      shortcut.set(current.key ?? null);
+      shortcutConfigured.set(current.configured);
+      shortcutReadError.set(current.updateError ?? "");
     } catch (error) {
-      shortcutReadError.set(errorMessage(error));
+      if (revision === shortcutRead) shortcutReadError.set(errorMessage(error));
     }
   }
 
-  async function load(target: Pane, path: string, options?: { from?: "open" | "terminal"; isCurrent?: () => boolean }) {
+  async function load(target: Pane, path: string, options?: {
+    from?: "open" | "terminal";
+    isCurrent?: () => boolean;
+    background?: boolean;
+  }) {
     const revision = ++generation;
     const currentPath = directory()?.path;
     const retainedPath = options?.from === "terminal" || currentPath === path ? currentPath : undefined;
     retryPath = path;
-    refreshing.set(retainedPath !== undefined);
-    loading.set(true);
+    refreshing.set(!options?.background && retainedPath !== undefined);
+    loading.set(!options?.background);
     notice.set("");
     browseFailed.set(false);
     try {
@@ -274,6 +287,33 @@ export function createPanel() {
     }
   }
 
+  async function refreshReopenedPane(target: Pane, request: ReopenRequest) {
+    const path = target.server ? await Rex.terminalDirectory(target).catch(() => "") : "";
+    if (reopening !== request || generation !== request.revision || pane() !== target) return;
+    const work = load(target, path, {
+      from: "terminal",
+      background: path !== "" && path === directory()?.path,
+    });
+    request.revision = generation;
+    await work;
+  }
+
+  function reopen(target: Pane) {
+    if (reopening?.revision === generation) {
+      reopening.again = true;
+      return;
+    }
+    terminalRequest++;
+    syncingTerminal.set(false);
+    const request = { revision: generation, again: false };
+    reopening = request;
+    void refreshReopenedPane(target, request).finally(() => {
+      if (reopening !== request) return;
+      reopening = undefined;
+      if (request.again && generation === request.revision && pane() === target) reopen(target);
+    });
+  }
+
   function open(link: string) {
     let target: Pane | null = null;
     let problem = "";
@@ -283,18 +323,21 @@ export function createPanel() {
       problem = errorMessage(error);
     }
 
+    const current = pane();
+    if (target && current && current.server === target.server
+        && current.session === target.session && current.block === target.block) {
+      if (directory()) {
+        reopen(current);
+        return;
+      }
+      if (loading()) return;
+    }
+
+    reopening = undefined;
     terminalRequest++;
     terminalPath = "";
     syncingTerminal.set(false);
     refreshAfterUpload = false;
-
-    const current = pane();
-    if (target && current && directory() && current.server === target.server
-        && current.session === target.session && current.block === target.block) {
-      void load(current, "", { from: "terminal" });
-      return;
-    }
-
     generation++;
     directory.set(null);
     searchQuery.set("");
@@ -404,22 +447,14 @@ export function createPanel() {
     if (enabling()) return;
     enabling.set(true);
     try {
-      if (key === undefined) await Rex.enableShortcut();
-      else {
+      if (key === undefined) {
+        await Rex.enableShortcut();
+      } else {
         shortcut.set(await Rex.setShortcut(key));
-        shortcutReadError.set("");
       }
-      shortcutReady.set(true);
+      await readShortcut();
     } finally {
       enabling.set(false);
-    }
-  }
-  async function enable() {
-    try {
-      await saveShortcut();
-      notice.set("");
-    } catch (error) {
-      notice.set(errorMessage(error));
     }
   }
   function enter(entry: Entry) {
@@ -531,7 +566,8 @@ export function createPanel() {
     transfers,
     shortcut,
     shortcutReadError,
-    shortcutReady,
+    shortcutConfigured,
+    readShortcut,
     enabling,
     saveShortcut,
     open,
@@ -558,7 +594,6 @@ export function createPanel() {
       const entries = entry && !selection().has(entry.name) ? [entry] : selected();
       return pickTransfer(false, !entries[0]?.file, entries);
     },
-    enable,
     enter,
   };
 }

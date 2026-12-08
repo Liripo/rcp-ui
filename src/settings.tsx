@@ -125,7 +125,9 @@ export function Settings(props: {
   current: string | null | undefined;
   readError: string;
   busy: boolean;
-  applyShortcut: (key: string) => Promise<void>;
+  shortcutMissing: boolean;
+  refreshShortcut: () => Promise<void>;
+  applyShortcut: (key?: string) => Promise<void>;
   conflictPolicy: ConflictPolicy;
   applyConflictPolicy: (policy: ConflictPolicy) => Promise<void>;
 }) {
@@ -143,6 +145,7 @@ export function Settings(props: {
       return;
     }
     error.set("");
+    void props.refreshShortcut();
     open.set(true);
     void typography.loadFonts();
   }
@@ -294,7 +297,19 @@ export function Settings(props: {
                 </View>
               </View>
               <View class="gap-2 rounded-lg border border-border bg-card p-3">
-                <Text class="text-sm text-foreground">{t("settings.shortcut")}</Text>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-sm text-foreground">{t("settings.shortcut")}</Text>
+                  <If when={props.shortcutMissing}>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy() || recording()}
+                      onPress={() => void apply(() => props.applyShortcut())}
+                    >
+                      {t("panel.enableShortcut")}
+                    </Button>
+                  </If>
+                </View>
                 <Text class="text-xs text-muted-foreground">
                   {props.current === null ? t("settings.customShortcut") : t("settings.shortcutHint")}
                 </Text>

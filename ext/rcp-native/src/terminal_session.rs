@@ -1,4 +1,5 @@
 use super::{Pane, RexDirectory, connection::RUNTIME, rex};
+use serde::Serialize;
 use std::{io, process::Stdio, sync::LazyLock, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -8,18 +9,22 @@ use tokio::{
 };
 
 const DIRECTORY_SCRIPT: &str = r#"
-for _ in io.stdin:lines() do
-  local reply = rex.block.call("com.superlogical.terminal", "list_dir", {
-    path = "", files = false, prefix = "/",
-  })
-  io.stdout:write(rex.json.encode({ path = reply.path, status = reply.status }), "\n")
+for line in io.stdin:lines() do
+  local request = assert(rex.json.decode(line))
+  local reply = assert(rex.block.call("com.superlogical.terminal", "list_dir", request))
+  local entries = reply.entries
+  -- rex.json.encode encodes an empty Lua table as an object, not an array.
+  if entries and #entries == 0 then entries = nil end
+  local response = { path = reply.path, status = reply.status, entries = entries, truncated = reply.truncated }
+  io.stdout:write(assert(rex.json.encode(response)), "\n")
   io.stdout:flush()
 end
 "#;
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
-const MAX_REPLY_BYTES: u64 = 256 * 1024;
+// Bound reusable responses in case the stream breaks. The one-shot call handles larger listings.
+const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 
 static BOUND: LazyLock<Mutex<Option<BoundTerminal>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -27,6 +32,13 @@ struct BoundTerminal {
     pane: Pane,
     process: Option<LuaProcess>,
     retry_at: Instant,
+}
+
+#[derive(Serialize)]
+struct ListRequest<'a> {
+    path: &'a str,
+    prefix: &'a str,
+    files: bool,
 }
 
 struct LuaProcess {
@@ -58,10 +70,12 @@ impl LuaProcess {
         })
     }
 
-    async fn directory(&mut self) -> io::Result<RexDirectory> {
-        self.input.write_all(b"cwd\n").await?;
+    async fn directory(&mut self, request: &ListRequest<'_>) -> io::Result<RexDirectory> {
+        let mut line = serde_json::to_vec(request).map_err(io::Error::other)?;
+        line.push(b'\n');
+        self.input.write_all(&line).await?;
         self.input.flush().await?;
-        let mut line = Vec::new();
+        line.clear();
         (&mut self.output)
             .take(MAX_REPLY_BYTES)
             .read_until(b'\n', &mut line)
@@ -86,8 +100,37 @@ impl LuaProcess {
     }
 }
 
+impl BoundTerminal {
+    async fn directory(
+        &mut self,
+        request: &ListRequest<'_>,
+        spawn: impl FnOnce(&Pane) -> io::Result<LuaProcess>,
+    ) -> Option<RexDirectory> {
+        let (mut process, limit) = match self.process.take() {
+            Some(process) => (process, QUERY_TIMEOUT),
+            None if self.retry_at <= Instant::now() => match spawn(&self.pane) {
+                Ok(process) => (process, START_TIMEOUT),
+                Err(_) => {
+                    self.retry_at = Instant::now() + RETRY_DELAY;
+                    return None;
+                }
+            },
+            None => return None,
+        };
+        if let Ok(Ok(directory)) = timeout(limit, process.directory(request)).await {
+            self.process = Some(process);
+            return Some(directory);
+        }
+        // A timed-out reply could still arrive, so discard the stream before another request.
+        process.close().await;
+        if limit == START_TIMEOUT {
+            self.retry_at = Instant::now() + RETRY_DELAY;
+        }
+        None
+    }
+}
+
 pub(super) fn bind(pane: Option<&Pane>) {
-    let pane = pane.filter(|pane| !pane.server.is_empty());
     RUNTIME.block_on(async {
         let mut bound = BOUND.lock().await;
         if bound.as_ref().map(|entry| &entry.pane) == pane {
@@ -104,16 +147,17 @@ pub(super) fn bind(pane: Option<&Pane>) {
     });
 }
 
-pub(super) fn query(pane: &Pane) -> Option<RexDirectory> {
-    if pane.server.is_empty() {
-        return None;
-    }
+pub(super) fn query(pane: &Pane, path: &str, prefix: &str, files: bool) -> Option<RexDirectory> {
+    let request = ListRequest {
+        path,
+        prefix,
+        files,
+    };
     RUNTIME.block_on(async {
         let mut bound = BOUND.lock().await;
         let entry = bound.as_mut().filter(|entry| entry.pane == *pane)?;
-        let (mut process, limit) = match entry.process.take() {
-            Some(process) => (process, QUERY_TIMEOUT),
-            None if entry.retry_at <= Instant::now() => {
+        entry
+            .directory(&request, |pane| {
                 let mut command = Command::from(rex(&pane.server));
                 command.args([
                     "do",
@@ -124,26 +168,9 @@ pub(super) fn query(pane: &Pane) -> Option<RexDirectory> {
                     "-e",
                     DIRECTORY_SCRIPT,
                 ]);
-                match LuaProcess::spawn(&mut command) {
-                    Ok(process) => (process, START_TIMEOUT),
-                    Err(_) => {
-                        entry.retry_at = Instant::now() + RETRY_DELAY;
-                        return None;
-                    }
-                }
-            }
-            None => return None,
-        };
-        if let Ok(Ok(directory)) = timeout(limit, process.directory()).await {
-            entry.process = Some(process);
-            return Some(directory);
-        }
-        // A timed-out reply could still arrive, so discard the stream before another request.
-        process.close().await;
-        if limit == START_TIMEOUT {
-            entry.retry_at = Instant::now() + RETRY_DELAY;
-        }
-        None
+                LuaProcess::spawn(&mut command)
+            })
+            .await
     })
 }
 
@@ -152,23 +179,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_one_fresh_reply_per_request_and_rejects_a_partial_reply() {
+    fn reuses_the_process_for_listings_and_reconnects_after_a_broken_reply() {
         RUNTIME.block_on(async {
-            let mut process = LuaProcess::spawn(Command::new("sh").arg("-c").arg(
-                r#"
+            let mut terminal = BoundTerminal {
+                pane: Pane::default(),
+                process: None,
+                retry_at: Instant::now(),
+            };
+            let cwd = ListRequest {
+                path: "",
+                prefix: "/",
+                files: false,
+            };
+            let listing = ListRequest {
+                path: r"C:\Demo files\",
+                prefix: "report & values",
+                files: true,
+            };
+            let script = r#"
 read -r request
+[ "$request" = "$CWD_REQUEST" ] || exit 1
 printf '%s\n' '{"path":"/first","status":"ok"}'
 read -r request
-printf '%s\n' '{"path":"/next directory","status":"ok"}'
+[ "$request" = "$LIST_REQUEST" ] || exit 1
+printf '%s\n' '{"path":"/next directory","status":"ok","truncated":true,"entries":[{"name":"report.txt","file":true,"size":11}]}'
+read -r request
+printf '%s\n' '{"path":"/missing","status":"not_found"}'
 read -r request
 printf '%s' '{"path":"/unfinished","status":"ok"}'
-"#,
-            ))
-            .unwrap();
-            assert_eq!(process.directory().await.unwrap().path, "/first");
-            assert_eq!(process.directory().await.unwrap().path, "/next directory");
-            assert!(process.directory().await.is_err());
-            process.close().await;
+"#;
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", script])
+                .env("CWD_REQUEST", r#"{"path":"","prefix":"/","files":false}"#)
+                .env(
+                    "LIST_REQUEST",
+                    r#"{"path":"C:\\Demo files\\","prefix":"report & values","files":true}"#,
+                );
+            let first = terminal
+                .directory(&cwd, |_| LuaProcess::spawn(&mut command))
+                .await
+                .unwrap();
+            assert_eq!(first.path, "/first");
+            assert!(first.entries.is_none());
+            let no_spawn = |_: &Pane| panic!("expected the live Lua process to be reused");
+            let second = terminal.directory(&listing, no_spawn).await.unwrap();
+            assert_eq!(second.path, "/next directory");
+            assert!(second.truncated);
+            let entries = second.entries.unwrap();
+            assert_eq!(entries[0].name, "report.txt");
+            assert_eq!(entries[0].size, Some(11));
+            let missing = terminal.directory(&cwd, no_spawn).await.unwrap();
+            assert_eq!(missing.status, "not_found");
+            assert!(terminal.directory(&cwd, no_spawn).await.is_none());
+
+            let recovered = terminal
+                .directory(&cwd, |_| {
+                    LuaProcess::spawn(Command::new("sh").args([
+                        "-c",
+                        r#"read -r request; printf '%s\n' '{"path":"/recovered","status":"ok"}'"#,
+                    ]))
+                })
+                .await
+                .unwrap();
+            assert_eq!(recovered.path, "/recovered");
+            terminal.process.take().unwrap().close().await;
         });
     }
 }
