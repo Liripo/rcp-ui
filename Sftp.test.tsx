@@ -9,6 +9,7 @@ const open = (entry: string, options?: OpenOptions) => openApp(entry, {
     ...options?.modules,
     "rcp-native": {
       "Rex.copyBatch": null, "Rex.currentShortcut": "ctrl+shift+j", "Rex.shortcutEnabled": false,
+      "Rex.activateMainWindow": async () => true,
       ...options?.modules?.["rcp-native"],
     },
   },

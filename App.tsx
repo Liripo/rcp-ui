@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Clipboard, cleanup, effect, keymap, List, mount, signal, Text, UrlScheme, View, type InputRef, type ViewRef } from "nsh";
+import { Clipboard, cleanup, effect, keymap, List, mount, platform, signal, Text, UrlScheme, View, type InputRef, type ViewRef } from "nsh";
 import { TitleBar } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import trayIcon from "./assets/rcp-ui-mark.svg";
@@ -534,7 +534,10 @@ mount(() => {
   const panel = createPanel();
   const appearance = createAppearance();
   const closeBehavior = createCloseBehavior();
-  const showMain = () => Window.get("main")?.focus();
+  const showMain = () => {
+    Window.get("main")?.focus();
+    if (platform.os === "windows") void Rex.activateMainWindow().catch(() => {});
+  };
   async function closeMain() {
     await closeBehavior.loaded;
     if (closeBehavior.mode() === "quit") {

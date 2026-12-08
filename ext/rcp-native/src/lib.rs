@@ -12,6 +12,8 @@ mod shortcut;
 mod terminal_session;
 mod transfer;
 mod transfer_control;
+#[cfg(windows)]
+mod window_activation;
 
 use language::tr;
 use nsh_core::prelude::*;
@@ -362,6 +364,14 @@ pub struct Rex;
 
 #[module]
 impl Rex {
+    /// Completes a user-requested activation after the desktop window is shown.
+    pub async fn activate_main_window() -> Result<bool, String> {
+        #[cfg(windows)]
+        return worker(window_activation::activate).await;
+        #[cfg(not(windows))]
+        Ok(true)
+    }
+
     /// Sets the language for native dialogs and diagnostics.
     pub fn set_language(language: String) {
         language::select(&language);

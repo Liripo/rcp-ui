@@ -5,6 +5,7 @@ const open = (entry: string, options?: OpenOptions) => openApp(entry, {
   locale: "zh-CN", ...options,
   modules: { ...options?.modules, "rcp-native": {
     "Rex.currentShortcut": "ctrl+shift+j", "Rex.shortcutEnabled": false,
+    "Rex.activateMainWindow": async () => true,
     ...options?.modules?.["rcp-native"],
   } },
 });
