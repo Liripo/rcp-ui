@@ -1,9 +1,17 @@
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    $version = (Get-Content nsh.json -Raw | ConvertFrom-Json).version
+    $app = Get-Content nsh.json -Raw | ConvertFrom-Json
+    $version = $app.version
     nsh package --target windows --out dist
     if ($LASTEXITCODE -ne 0) { throw 'nsh package failed' }
+    # NSH 0.8 omits URL schemes from the Windows package metadata and installer.
+    $metadataPath = (Resolve-Path -LiteralPath 'dist/RCP UI/nsh/app.json').Path
+    $metadata = Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+    $metadata | Add-Member -NotePropertyName schemes -NotePropertyValue @($app.schemes) -Force
+    [IO.File]::WriteAllText($metadataPath, ($metadata | ConvertTo-Json -Depth 10 -Compress), [Text.UTF8Encoding]::new($false))
+    $protocol = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'windows-protocol.iss') -Raw
+    Add-Content -LiteralPath 'dist/RCP UI.iss' -Value ("`r`n" + $protocol) -Encoding utf8
     $licenses = New-Item -ItemType Directory -Force -Path 'dist/RCP UI/ThirdParty'
     Copy-Item -Path 'src/ui/vendor/LICENSE','src/ui/vendor/LICENSE-APACHE','src/ui/vendor/NOTICE' -Destination $licenses.FullName
     $iscc = (Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue).Source
