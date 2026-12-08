@@ -6,6 +6,8 @@
 
 RCP UI opens a file panel for the current Rex terminal directory. Browse, upload, and download files and folders with **Ctrl + Shift + J**, and follow directory changes in the terminal.
 
+![File selection and the download queue in the light theme](./assets/rcp-ui-demo.gif)
+
 ## Install
 
 RCP UI supports Windows and macOS. Download the installer for your system from [GitHub Releases](https://github.com/Liripo/rcp-ui/releases).
