@@ -1,5 +1,7 @@
-import { platform, signal, Storage } from "nsh";
+import { t } from "nsh/i18n";
+import { cleanup, computed, platform, signal, Storage, type Modifiers } from "nsh";
 import { Rex, type Directory, type Entry, type Pane } from "rcp-native";
+import { createTransferQueue, errorMessage, pending, type TransferRequest } from "./transfers";
 
 function context(link: string): Pane {
   const url = new URL(link);
@@ -10,7 +12,7 @@ function context(link: string): Pane {
     url.username ||
     url.password
   ) {
-    throw new Error("无效的文件面板链接");
+    throw new Error(t("panel.invalidLink"));
   }
   return {
     server: url.searchParams.get("server") ?? "",
@@ -55,43 +57,60 @@ export function directorySegments(path: string): { name: string; path: string }[
   }));
 }
 
-function join(directory: string, name: string) {
+export function childPath(directory: string, name: string) {
   const sep =
     directory.includes("\\") && !directory.startsWith("/") ? "\\" : "/";
   return directory.endsWith(sep) ? directory + name : directory + sep + name;
 }
 
-const message = (error: unknown) =>
-  error instanceof Error ? error.message : String(error);
-type Request = {
-  pane: Pane;
-  upload: boolean;
-  directory: string;
-  local: string;
-  name: string;
-  folder: boolean;
-  existing: string;
-};
+export function pathFromInput(input: string, current: string) {
+  if (input === "~" || input.startsWith("~/") || input.startsWith("~\\"))
+    return input;
+  const windows = /^[a-z]:[\\/]/i.test(current) || current.startsWith("\\\\");
+  if (!windows) return input.startsWith("/") ? input : childPath(current, input);
+  if (/^[a-z]:[\\/]/i.test(input) || /^[\\/]{2}/.test(input))
+    return input.replaceAll("/", "\\");
+  if (/^[\\/]/.test(input))
+    return childPath(directorySegments(current)[0]?.path ?? current, input.slice(1).replaceAll("/", "\\"));
+  return childPath(current, input.replaceAll("/", "\\"));
+}
+
 type RenameTarget = { pane: Pane; directory: string; entry: Entry };
-export type Job = Request & {
-  id: number;
-  state: "等待中" | "传输中" | "已完成" | "失败";
-  detail: string;
-};
-type TransferPhase = "unavailable" | "running" | "pausing" | "paused";
-export type ActiveTransfer = { id: number; phase: TransferPhase };
+type RemoveTarget = { pane: Pane; directory: string; names: string[] };
+type TerminalSync = "once" | "start" | "follow";
 
 export function createPanel() {
   const pane = signal<Pane | null>(null);
   const directory = signal<Directory | null>(null);
-  const selected = signal<Entry | null>(null);
+  const searchQuery = signal("");
+  const searchTerm = computed(() => searchQuery().trim().normalize("NFC").toLowerCase());
+  const entries = computed(() => {
+    const all = directory()?.entries ?? [];
+    const term = searchTerm();
+    return term ? all.filter(entry => entry.name.normalize("NFC").toLowerCase().includes(term)) : all;
+  });
+  const selection = signal<ReadonlySet<string>>(new Set());
+  const selected = computed(() => {
+    const names = selection();
+    return entries().filter(entry => names.has(entry.name));
+  });
+  let selectionAnchor: string | null = null;
   const loading = signal(false);
+  const refreshing = signal(false);
   const notice = signal("");
+  const browseFailed = signal(false);
+  const following = signal(false);
+  const syncingTerminal = signal(false);
   const picking = signal(false);
   const renameTarget = signal<RenameTarget | null>(null);
   const renameName = signal("");
   const renameError = signal("");
   const renaming = signal(false);
+  const removeTarget = signal<RemoveTarget | null>(null);
+  const removing = signal(false);
+  const terminalSyncReady = () => !!pane() && !!directory() && !loading() && !syncingTerminal() && !picking() && !renameTarget();
+  const canSyncOnce = () => !following() && terminalSyncReady();
+  const canToggleFollow = () => following() || terminalSyncReady();
   const downloads = signal(Rex.startDirectory(""));
   let initialHistory = true;
   void Storage.getItem("downloadDirectory")
@@ -99,137 +118,216 @@ export function createPanel() {
       if (initialHistory) downloads.set(Rex.startDirectory(saved ?? ""));
     })
     .catch(() => {});
-  const jobs = signal<Job[]>([]);
-  const activeTransfer = signal<ActiveTransfer | null>(null);
+  const shortcut = signal<string | null | undefined>(undefined);
+  const shortcutReadError = signal("");
   const shortcutReady = signal(false);
   const enabling = signal(false);
+  void readShortcut();
   let generation = 0;
-  let draining = false;
   let retryPath = "";
+  let terminalPath = "";
+  let terminalRequest = 0;
+  let refreshAfterUpload = false;
+  const transfers = createTransferQueue(request => {
+    if (pane() !== request.pane || directory()?.path !== request.directory) return;
+    if (loading()) refreshAfterUpload = true;
+    else void load(request.pane, request.directory);
+  });
 
-  async function load(target: Pane, path: string, connecting = false) {
-    const revision = ++generation;
-    retryPath = path;
-    loading.set(true);
-    selected.set(null);
-    notice.set("");
+  function replaceSelection(entries: Entry[]) {
+    selection.set(new Set(entries.map(entry => entry.name)));
+    selectionAnchor = entries[0]?.name ?? null;
+  }
+
+  function search(value: string) {
+    if (value === searchQuery()) return;
+    replaceSelection([]);
+    searchQuery.set(value);
+  }
+
+  function select(entry: Entry, modifiers?: Modifiers) {
+    const toggle = platform.os === "macos" ? modifiers?.platform : modifiers?.control;
+    if (modifiers?.shift) {
+      const visible = entries();
+      const start = visible.findIndex(item => item.name === selectionAnchor);
+      const end = visible.findIndex(item => item.name === entry.name);
+      if (start >= 0 && end >= 0) {
+        const names = visible.slice(Math.min(start, end), Math.max(start, end) + 1).map(item => item.name);
+        selection.set(new Set(toggle ? [...selection(), ...names] : names));
+        return;
+      }
+    }
+    if (toggle) {
+      const next = new Set(selection());
+      if (next.has(entry.name)) next.delete(entry.name);
+      else next.add(entry.name);
+      selection.set(next);
+      selectionAnchor = entry.name;
+      return;
+    }
+    replaceSelection([entry]);
+  }
+
+  async function readShortcut() {
     try {
-      const snapshot = connecting
-        ? await Rex.connect(target)
-        : await Rex.list(target, path);
-      if (generation === revision) directory.set(snapshot);
+      shortcut.set(await Rex.currentShortcut());
     } catch (error) {
-      if (generation === revision) notice.set(message(error));
-    } finally {
-      if (generation === revision) loading.set(false);
+      shortcutReadError.set(errorMessage(error));
     }
   }
-  function open(link: string) {
-    generation++;
-    loading.set(false);
-    directory.set(null);
-    selected.set(null);
-    pane.set(null);
+
+  async function load(target: Pane, path: string, options?: { from?: "open" | "terminal"; isCurrent?: () => boolean }) {
+    const revision = ++generation;
+    const currentPath = directory()?.path;
+    const retainedPath = options?.from === "terminal" || currentPath === path ? currentPath : undefined;
+    retryPath = path;
+    refreshing.set(retainedPath !== undefined);
+    loading.set(true);
+    notice.set("");
+    browseFailed.set(false);
     try {
-      const target = context(link);
-      pane.set(target);
-      void load(target, "", true);
+      const snapshot = options?.from === "open"
+        ? await Rex.connect(target)
+        : await Rex.list(target, path);
+      if (generation !== revision || options?.isCurrent?.() === false) return false;
+      if (options?.from) terminalPath = snapshot.path;
+      if (directory()?.path === snapshot.path) {
+        const old = selection();
+        const retained = snapshot.entries.filter(item => old.has(item.name));
+        selection.set(new Set(retained.map(item => item.name)));
+        if (!snapshot.entries.some(item => item.name === selectionAnchor)) {
+          selectionAnchor = retained[0]?.name ?? null;
+        }
+      } else {
+        searchQuery.set("");
+        replaceSelection([]);
+      }
+      directory.set(snapshot);
+      return true;
     } catch (error) {
-      notice.set(message(error));
+      if (generation === revision && options?.isCurrent?.() !== false) {
+        notice.set(errorMessage(error));
+        browseFailed.set(true);
+      }
+      return false;
+    } finally {
+      if (generation === revision) {
+        loading.set(false);
+        refreshing.set(false);
+        if (refreshAfterUpload) {
+          refreshAfterUpload = false;
+          const currentPath = directory()?.path;
+          if (currentPath && currentPath === (retainedPath ?? path) && !browseFailed())
+            void load(target, currentPath);
+        }
+      }
+    }
+  }
+
+  async function syncTerminal(mode: TerminalSync) {
+    const target = pane();
+    if (!target || !terminalSyncReady()) return;
+    const revision = ++terminalRequest;
+    const directoryRevision = generation;
+    const manual = mode === "once";
+    const isCurrent = () => terminalRequest === revision && target === pane() && (manual || following());
+    syncingTerminal.set(true);
+    try {
+      const path = await Rex.terminalDirectory(target);
+      if (!isCurrent() || generation !== directoryRevision) return;
+      const changed = terminalPath !== path;
+      terminalPath = path;
+      if ((mode !== "follow" || changed) && directory()?.path !== path) {
+        await load(target, path, manual ? { from: "terminal", isCurrent } : { isCurrent });
+      } else if (mode !== "follow" && !browseFailed()) notice.set("");
+    } catch (error) {
+      if (isCurrent() && generation === directoryRevision) {
+        if (manual) reportError(error);
+        else {
+          following.set(false);
+          reportError(t("panel.followError", { detail: errorMessage(error) }));
+        }
+      }
+    } finally {
+      if (terminalRequest === revision) syncingTerminal.set(false);
+    }
+  }
+
+  const followTimer = setInterval(() => {
+    if (following()) void syncTerminal("follow");
+  }, 1500);
+  cleanup(() => clearInterval(followTimer));
+
+  function syncOnce() {
+    if (canSyncOnce()) void syncTerminal("once");
+  }
+
+  function toggleFollow() {
+    if (!canToggleFollow()) return;
+    if (following()) {
+      terminalRequest++;
+      syncingTerminal.set(false);
+      following.set(false);
+    } else {
+      following.set(true);
+      void syncTerminal("start");
+    }
+  }
+
+  function open(link: string) {
+    let target: Pane | null = null;
+    let problem = "";
+    try {
+      target = context(link);
+    } catch (error) {
+      problem = errorMessage(error);
+    }
+
+    terminalRequest++;
+    terminalPath = "";
+    syncingTerminal.set(false);
+    refreshAfterUpload = false;
+
+    const current = pane();
+    if (target && current && directory() && current.server === target.server
+        && current.session === target.session && current.block === target.block) {
+      void load(current, "", { from: "terminal" });
+      return;
+    }
+
+    generation++;
+    directory.set(null);
+    searchQuery.set("");
+    replaceSelection([]);
+    pane.set(target);
+    if (target) void load(target, "", { from: "open" });
+    else {
+      loading.set(false);
+      refreshing.set(false);
+      browseFailed.set(false);
+      notice.set(problem);
     }
   }
   function browse(path: string) {
     const target = pane();
     if (target) void load(target, path);
   }
+  async function jump(input: string, base: string) {
+    const target = pane();
+    if (!target || !directory() || loading() || !input) return false;
+    return load(target, pathFromInput(input, base));
+  }
   function retry() {
     const target = pane();
-    if (target) void load(target, retryPath, !directory());
+    if (!target) return;
+    if (!directory()) void load(target, retryPath, { from: "open" });
+    else if (!retryPath) void load(target, "", { from: "terminal" });
+    else void load(target, retryPath);
   }
-  function updateJob(
-    id: number,
-    patch: Partial<Pick<Job, "state" | "detail">>,
-  ) {
-    jobs.update((items) =>
-      items.map((job) => (job.id === id ? { ...job, ...patch } : job)),
-    );
-  }
-  async function drain() {
-    if (draining) return;
-    draining = true;
-    try {
-      for (;;) {
-        const job = jobs().find((item) => item.state === "等待中");
-        if (!job) break;
-        updateJob(job.id, { state: "传输中" });
-        activeTransfer.set({ id: job.id, phase: "unavailable" });
-        const timer = setInterval(() => {
-          void refreshTransferState(job.id);
-          const detail = Rex.progress();
-          if (
-            detail &&
-            detail !== jobs().find((item) => item.id === job.id)?.detail
-          )
-            updateJob(job.id, { detail });
-        }, 240);
-        try {
-          await Rex.copy(
-            job.id,
-            job.pane,
-            job.upload,
-            job.local,
-            job.directory,
-            job.name,
-            job.folder,
-            job.existing,
-          );
-          updateJob(job.id, { state: "已完成", detail: Rex.progress() });
-          if (
-            job.upload &&
-            pane() === job.pane &&
-            directory()?.path === job.directory &&
-            !loading()
-          )
-            browse(job.directory);
-        } catch (error) {
-          updateJob(job.id, { state: "失败", detail: message(error) });
-        } finally {
-          clearInterval(timer);
-          activeTransfer.set(null);
-        }
-      }
-    } finally {
-      draining = false;
-    }
-  }
-  function enqueue(request: Request) {
-    jobs.update((items) => [
-      ...items,
-      { ...request, id: Rex.nextTransferId(), state: "等待中", detail: "" },
-    ]);
-    void drain();
-  }
-  async function refreshTransferState(id: number) {
-    const raw = await Rex.transferState(id);
-    const phase: TransferPhase = raw === "running" || raw === "pausing" || raw === "paused" ? raw : "unavailable";
-    if (activeTransfer()?.id === id && activeTransfer()?.phase !== phase)
-      activeTransfer.set({ id, phase });
-  }
-  async function toggleTransferPause(id: number) {
-    const active = activeTransfer();
-    if (!active || active.id !== id || active.phase === "unavailable") return;
-    const paused = active.phase === "running";
-    const accepted = await Rex.setTransferPaused(id, paused);
-    if (activeTransfer()?.id !== id) return;
-    if (accepted)
-      activeTransfer.set({ id, phase: paused ? "pausing" : "running" });
-    else await refreshTransferState(id);
-  }
-  async function pickTransfer(upload: boolean, folder: boolean, item = selected()) {
+  async function pickTransfer(upload: boolean, folder: boolean, entries: Entry[] = []) {
     const target = pane(),
-      dir = directory(),
-      entry = item;
-    if (!target || !dir || picking() || (!upload && !entry)) return;
+      dir = directory();
+    if (!target || !dir || loading() || picking() || (!upload && !entries.length)) return;
     picking.set(true);
     const key = upload ? "uploadDirectory" : "downloadDirectory";
     try {
@@ -239,6 +337,23 @@ export function createPanel() {
         initialHistory = false;
         downloads.set(Rex.startDirectory(start));
       }
+      const base = { pane: target, directory: dir.path, upload, existing: "" };
+      if (entries.length > 1) {
+        const choice = await Rex.pickBatchDownloads(entries.map(entry => entry.name), start);
+        if (!choice) return;
+        const byName = new Map(entries.map(entry => [entry.name, entry]));
+        await remember(choice.directory, key);
+        transfers.enqueue(choice.items.flatMap(item => {
+          const entry = byName.get(item.name);
+          if (!entry) return [];
+          const request: TransferRequest = {
+            ...base, name: entry.name, folder: !entry.file, local: item.path ?? "",
+          };
+          return [{ request, skip: item.path ? undefined : item.detail }];
+        }));
+        return;
+      }
+      const entry = entries[0];
       const choice = await Rex.pick(
         upload,
         folder,
@@ -246,46 +361,74 @@ export function createPanel() {
         start,
       );
       if (!choice || choice.paths.length === 0) return;
-      if (!upload) downloads.set(choice.directory);
-      // Persist only confirmed choices. The copy can proceed even if preferences are read-only.
-      await Storage.setItem(key, choice.directory).catch(() => {});
-      for (const local of choice.paths) {
+      await remember(choice.directory, key);
+      transfers.enqueue(choice.paths.flatMap(local => {
         const parts = local
           .split(platform.os === "windows" ? /[\\/]/ : "/")
           .filter(Boolean);
         const name = upload ? parts.pop() : entry?.name;
-        if (name)
-          enqueue({
-            pane: target,
-            upload,
-            local,
-            directory: dir.path,
-            name,
-            folder,
-            existing: choice.existing,
-          });
-      }
+        return name ? [{ request: { ...base, local, name, folder, existing: choice.existing } }] : [];
+      }));
     } catch (error) {
-      notice.set(message(error));
+      notice.set(errorMessage(error));
+      browseFailed.set(false);
     } finally {
       picking.set(false);
     }
   }
-  async function enable() {
+
+  async function remember(path: string, key: string) {
+    if (key === "downloadDirectory") downloads.set(path);
+    await Storage.setItem(key, path).catch(() => {});
+  }
+
+  async function dropUploads(uris: string[]) {
+    const target = pane(), dir = directory();
+    if (!target || !dir || loading() || picking()) return;
+    try {
+      const items = await Rex.droppedUploads(uris);
+      if (!items.length) throw new Error(t("panel.dropReadError"));
+      transfers.enqueue(items.map(item => ({
+        request: {
+          pane: target, directory: dir.path, upload: true, existing: "",
+          name: item.name, folder: item.folder, local: item.path ?? "",
+        },
+        skip: item.path ? undefined : item.detail,
+      })));
+    } catch (error) {
+      notice.set(errorMessage(error));
+      browseFailed.set(false);
+    }
+  }
+  async function saveShortcut(key?: string) {
+    if (enabling()) return;
     enabling.set(true);
     try {
-      await Rex.enableShortcut();
+      if (key === undefined) await Rex.enableShortcut();
+      else {
+        shortcut.set(await Rex.setShortcut(key));
+        shortcutReadError.set("");
+      }
       shortcutReady.set(true);
-      notice.set("");
-    } catch (error) {
-      notice.set(message(error));
     } finally {
       enabling.set(false);
     }
   }
+  async function enable() {
+    try {
+      await saveShortcut();
+      notice.set("");
+    } catch (error) {
+      notice.set(errorMessage(error));
+    }
+  }
   function enter(entry: Entry) {
     const dir = directory();
-    if (dir && !entry.file) browse(join(dir.path, entry.name));
+    if (dir && !entry.file) browse(childPath(dir.path, entry.name));
+  }
+  function reportError(error: unknown) {
+    notice.set(errorMessage(error));
+    browseFailed.set(false);
   }
   function beginRename(entry: Entry) {
     const target = pane(), dir = directory();
@@ -301,7 +444,7 @@ export function createPanel() {
     const target = renameTarget(), name = renameName();
     if (!target || renaming()) return;
     if (!name || name === "." || name === ".." || /[/\\\x00-\x1f]/.test(name)) {
-      renameError.set("名称不能为空，也不能包含路径分隔符或控制字符");
+      renameError.set(t("panel.invalidName"));
       return;
     }
     if (name === target.entry.name) { cancelRename(); return; }
@@ -312,28 +455,88 @@ export function createPanel() {
       renameTarget.set(null);
       if (pane() === target.pane && directory()?.path === target.directory) {
         await load(target.pane, target.directory);
-        selected.set(directory()?.entries.find(entry => entry.name === name) ?? null);
+        if (pane() === target.pane && directory()?.path === target.directory)
+          replaceSelection(entries().filter(entry => entry.name === name));
       }
     } catch (error) {
-      renameError.set(message(error));
+      renameError.set(errorMessage(error));
     } finally {
       renaming.set(false);
+    }
+  }
+
+  function canRemove() {
+    return !!pane() && !!directory() && selected().length > 0 && !loading() && !picking()
+      && !renameTarget() && !removing() && !transfers.jobs().some(pending);
+  }
+
+  function beginRemove() {
+    const target = pane(), current = directory();
+    if (!target || !current || !canRemove()) return;
+    removeTarget.set({ pane: target, directory: current.path, names: selected().map(entry => entry.name) });
+  }
+
+  function cancelRemove() {
+    if (!removing()) removeTarget.set(null);
+  }
+
+  async function confirmRemove() {
+    const target = removeTarget();
+    if (!target || removing()) return;
+    const stillHere = () => pane() === target.pane && directory()?.path === target.directory;
+    if (!stillHere() || loading() || transfers.jobs().some(pending)) {
+      removeTarget.set(null);
+      reportError(t("panel.deleteSelectionChanged"));
+      return;
+    }
+    removing.set(true);
+    let problem = "";
+    try {
+      const failures = await Rex.removeEntries(target.pane, target.directory, target.names);
+      if (failures.length) problem = [t("panel.deleteError", { count: failures.length }), ...failures].join("\n");
+    } catch (error) {
+      problem = errorMessage(error);
+    } finally {
+      if (stillHere()) {
+        await load(target.pane, target.directory);
+        if (problem && stillHere()) reportError(problem);
+      }
+      removeTarget.set(null);
+      removing.set(false);
     }
   }
   return {
     pane,
     directory,
+    entries,
+    searchQuery,
+    searching: () => !!searchTerm(),
+    search,
     selected,
+    isSelected: (name: string) => selection().has(name),
+    select,
+    selectAll: () => replaceSelection(entries()),
+    clearSelection: () => replaceSelection([]),
     loading,
+    refreshing,
     notice,
+    reportError,
+    browseFailed,
+    following,
+    canToggleFollow,
+    toggleFollow,
+    canSyncOnce,
+    syncOnce,
     downloads,
-    jobs,
-    activeTransfer,
-    toggleTransferPause,
+    transfers,
+    shortcut,
+    shortcutReadError,
     shortcutReady,
     enabling,
+    saveShortcut,
     open,
     browse,
+    jump,
     retry,
     picking,
     renameTarget,
@@ -343,13 +546,19 @@ export function createPanel() {
     beginRename,
     cancelRename,
     confirmRename,
+    removeTarget,
+    removing,
+    canRemove,
+    beginRemove,
+    cancelRemove,
+    confirmRemove,
     upload: (folder: boolean) => pickTransfer(true, folder),
-    download: (entry = selected()) => pickTransfer(false, !entry?.file, entry),
+    dropUploads,
+    download: (entry?: Entry) => {
+      const entries = entry && !selection().has(entry.name) ? [entry] : selected();
+      return pickTransfer(false, !entries[0]?.file, entries);
+    },
     enable,
     enter,
-    clearFinished: () =>
-      jobs.update((items) =>
-        items.filter((job) => job.state === "等待中" || job.state === "传输中"),
-      ),
   };
 }

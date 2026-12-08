@@ -33,4 +33,4 @@ rex.action{
     assert(result and result.ok, err or (result and result.stderr))
   end,
 }
-rex.bind("ctrl+shift+j", "rcp_ui")
+rex.bind(launch.shortcut or "ctrl+shift+j", "rcp_ui")

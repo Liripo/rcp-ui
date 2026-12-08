@@ -99,11 +99,11 @@ export function Input(props: InputProps) {
         input.focus();
         const copyable = hasSelection && !props.masked;
         void Menu.popup([
-          { label: "剪切", role: "cut", disabled: props.readonly || !copyable },
-          { label: "复制", role: "copy", disabled: !copyable },
-          { label: "粘贴", role: "paste", disabled: props.readonly },
+          { role: "cut", disabled: props.readonly || !copyable },
+          { role: "copy", disabled: !copyable },
+          { role: "paste", disabled: props.readonly },
           { type: "separator" },
-          { label: "全选", role: "selectAll" },
+          { role: "selectAll" },
         ], event.pagePosition);
       }}
       onFocus={() => {

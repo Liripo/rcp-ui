@@ -1,9 +1,11 @@
 use super::{output, rex};
+use crate::language::tr;
 use anyhow::{Context, Result, bail};
 use russh_sftp::client::{Config, SftpSession};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    io::{Read, Seek},
     process::Stdio,
     sync::{Arc, LazyLock},
     time::Duration,
@@ -21,7 +23,6 @@ static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> =
 struct Session {
     sftp: Arc<SftpSession>,
     child: Child,
-    _errors: tempfile::NamedTempFile,
 }
 
 impl Drop for Session {
@@ -39,7 +40,7 @@ struct HostEntry {
     host: Host,
 }
 #[derive(Deserialize)]
-struct Host {
+pub(super) struct Host {
     label: String,
     #[serde(default)]
     endpoints: Vec<String>,
@@ -47,13 +48,28 @@ struct Host {
 
 fn hosts() -> Result<Hosts> {
     let data = output(rex("").args(["hosts", "--json"])).map_err(anyhow::Error::msg)?;
-    serde_json::from_slice(&data).context("Rex 主机响应无效")
+    serde_json::from_slice(&data).context(tr!("native.invalidRexHostResponse"))
 }
 
-pub fn known(server: &str) -> std::result::Result<bool, String> {
+pub(super) fn paired_host(server: &str) -> std::result::Result<Option<Host>, String> {
     hosts()
-        .map(|h| !server.contains(':') && h.hosts.iter().any(|h| h.host.label == server))
+        .map(|h| {
+            h.hosts
+                .into_iter()
+                .map(|entry| entry.host)
+                .find(|host| !server.contains(':') && host.label == server)
+        })
         .map_err(|e| format!("{e:#}"))
+}
+
+impl Host {
+    pub(super) fn sftp_destination(&self) -> Option<String> {
+        // Preserve Rex's endpoint selection for other host configurations.
+        let [endpoint] = self.endpoints.as_slice() else {
+            return None;
+        };
+        destination(endpoint)
+    }
 }
 
 fn destination(endpoint: &str) -> Option<String> {
@@ -80,16 +96,12 @@ pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
         .hosts
         .into_iter()
         .find(|h| h.host.label == server)
-        .context("Rex 未配对此主机")?
+        .context(tr!("native.unknownRexHost"))?
         .host;
-    // Preserve Rex's endpoint selection for other host configurations.
-    let [endpoint] = host.endpoints.as_slice() else {
+    let Some(destination) = host.sftp_destination() else {
         return Ok(None);
     };
-    let Some(destination) = destination(endpoint) else {
-        return Ok(None);
-    };
-    let errors = tempfile::NamedTempFile::new()?;
+    let mut errors = tempfile::tempfile()?;
     let mut command = Command::new("ssh");
     super::configure_process(command.as_std_mut());
     command
@@ -110,10 +122,10 @@ pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::from(errors.reopen()?));
-    let mut child = command.spawn().context("无法运行 SSH")?;
-    let reader = child.stdout.take().context("SSH 标准输出不可用")?;
-    let writer = child.stdin.take().context("SSH 标准输入不可用")?;
+        .stderr(Stdio::from(errors.try_clone()?));
+    let mut child = command.spawn().context(tr!("native.sshStart"))?;
+    let reader = child.stdout.take().context(tr!("native.sshOutput"))?;
+    let writer = child.stdin.take().context(tr!("native.sshInput"))?;
     let config = Config {
         max_concurrent_reads: 32,
         max_concurrent_writes: 32,
@@ -128,13 +140,20 @@ pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
         Ok(Ok(sftp)) => Arc::new(sftp),
         failure => {
             let _ = child.kill().await;
-            let detail = std::fs::read_to_string(errors.path()).unwrap_or_default();
+            let mut detail = String::new();
+            if errors.rewind().is_ok() {
+                let _ = errors.read_to_string(&mut detail);
+            }
             let reason = match failure {
-                Err(_) => "SFTP 连接超时".into(),
+                Err(_) => tr!("native.sftpTimeout"),
                 Ok(Err(e)) => e.to_string(),
                 Ok(Ok(_)) => unreachable!(),
             };
-            bail!("无法连接 SFTP：{reason} {}", detail.trim());
+            bail!(tr!(
+                "native.sshConnect",
+                reason = reason,
+                detail = detail.trim()
+            ));
         }
     };
     sessions.insert(
@@ -142,12 +161,12 @@ pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
         Session {
             sftp: sftp.clone(),
             child,
-            _errors: errors,
         },
     );
     Ok(Some(sftp))
 }
 
+#[cfg(test)]
 pub fn prepare(server: &str) -> std::result::Result<(), String> {
     RUNTIME
         .block_on(session(server))

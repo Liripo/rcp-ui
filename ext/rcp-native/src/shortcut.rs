@@ -1,3 +1,4 @@
+use crate::language::tr;
 use serde::Deserialize;
 use std::{
     env, fs,
@@ -11,6 +12,9 @@ use tempfile::NamedTempFile;
 const BINDINGS: &str = include_str!("../../../integration/rcp_ui.lua");
 const LEGACY_BINDINGS: &str = include_str!("../../../integration/rcp_ui.legacy.lua");
 const MARKER: &str = "require(\"rcp_ui\") -- Liripo/rcp-ui";
+const DEFAULT_SHORTCUT: &str = "ctrl+shift+j";
+const SHORTCUT_FIELD: &str = "  shortcut = ";
+static CONFIG_UPDATE: Mutex<()> = Mutex::new(());
 static DEV_INBOX: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn development_port(args: impl IntoIterator<Item = String>) -> Option<u16> {
@@ -94,10 +98,18 @@ fn lua_string(value: &str) -> String {
 }
 
 fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
-    let mut temp =
-        NamedTempFile::new_in(path.parent().ok_or("无效配置路径")?).map_err(|e| e.to_string())?;
+    let mut temp = NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| tr!("native.invalidConfigPath"))?,
+    )
+    .map_err(|e| e.to_string())?;
     temp.write_all(contents.as_bytes())
         .map_err(|e| e.to_string())?;
+    if let Ok(metadata) = fs::metadata(path) {
+        temp.as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|e| e.to_string())?;
+    }
     temp.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -113,46 +125,178 @@ fn config_path() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|p| p.join(".config")));
     base.map(|p| p.join("rex").join("init.lua"))
-        .ok_or("无法确定 Rex 配置目录".into())
+        .ok_or(tr!("native.rexConfigDirectory"))
 }
 
-fn read(path: &Path) -> Result<String, String> {
+fn read(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
-        Ok(s) => Ok(s),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
 }
 
-fn configure(path: &Path, inbox: Option<&Path>) -> Result<(), String> {
-    let parent = path.parent().ok_or("无效配置路径")?;
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let launch = match inbox {
-        Some(path) => format!(
-            "return {{ inbox = {} }}\n",
-            lua_string(&path.to_string_lossy())
-        ),
-        None => "return {}\n".into(),
-    };
-    write_atomic(&parent.join("rcp_ui_launch.lua"), &launch)?;
-    let module = parent.join("rcp_ui.lua");
-    // An existing, edited module belongs to the user.
-    if !module.exists()
-        || read(&module)?.replace("\r\n", "\n") == LEGACY_BINDINGS.replace("\r\n", "\n")
+fn stock_module(contents: &str) -> bool {
+    let contents = contents.replace("\r\n", "\n");
+    let bindings = BINDINGS.replace("\r\n", "\n");
+    contents == bindings
+        || contents == LEGACY_BINDINGS.replace("\r\n", "\n")
+        || contents == bindings.replace("launch.shortcut or ", "")
+}
+
+fn config_dir(path: &Path) -> Result<&Path, String> {
+    path.parent()
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            }
+        })
+        .ok_or_else(|| tr!("native.invalidConfigPath"))
+}
+
+fn saved_shortcut(launch: &str) -> Result<String, String> {
+    if let Some(value) = launch
+        .lines()
+        .find_map(|line| line.strip_prefix(SHORTCUT_FIELD))
     {
-        write_atomic(&module, BINDINGS)?;
+        return serde_json::from_str(value.trim_end_matches(','))
+            .map_err(|e| tr!("native.readShortcutFailed", error = e));
     }
-    let old = read(path)?;
-    if old.lines().any(|line| line.trim() == MARKER) {
-        return Ok(());
+    Ok(DEFAULT_SHORTCUT.into())
+}
+
+pub fn current() -> Result<Option<String>, String> {
+    let _guard = CONFIG_UPDATE.lock().unwrap();
+    current_at(&config_path()?)
+}
+
+fn current_at(path: &Path) -> Result<Option<String>, String> {
+    let dir = config_dir(path)?;
+    if read(&dir.join("rcp_ui.lua"))?.is_some_and(|module| !stock_module(&module)) {
+        return Ok(None);
     }
-    let mut init = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    init.write_all(format!("\n{MARKER}\n").as_bytes())
-        .map_err(|e| e.to_string())
+    let launch = read(&dir.join("rcp_ui_launch.lua"))?.unwrap_or_default();
+    saved_shortcut(&launch).map(Some)
+}
+
+fn shortcut_literal(key: &str) -> Result<String, String> {
+    if key.is_empty() || key.chars().any(char::is_control) {
+        return Err(tr!("native.missingShortcut"));
+    }
+    // With control characters excluded, JSON and Lua share the same string escapes.
+    serde_json::to_string(key).map_err(|e| e.to_string())
+}
+
+struct ConfigChange {
+    path: PathBuf,
+    old: Option<String>,
+    new: String,
+}
+
+fn config_changes(
+    path: &Path,
+    inbox: Option<&Path>,
+    key: Option<&str>,
+) -> Result<Vec<ConfigChange>, String> {
+    let parent = config_dir(path)?;
+    let module_path = parent.join("rcp_ui.lua");
+    let launch_path = parent.join("rcp_ui_launch.lua");
+    let module = read(&module_path)?;
+    let launch = read(&launch_path)?;
+    let init = read(path)?;
+    let managed = module.as_deref().is_none_or(stock_module);
+    if !managed && key.is_some() {
+        return Err(tr!(
+            "native.customShortcutConfig",
+            path = module_path.display()
+        ));
+    }
+
+    let mut new_launch = String::from("return {\n");
+    if let Some(inbox) = inbox {
+        let path = lua_string(&inbox.to_string_lossy());
+        new_launch.push_str(&format!("  inbox = {path},\n"));
+    }
+    // Preserve the saved key when switching between installed and development windows.
+    let key = match key {
+        Some(key) => key.to_owned(),
+        None => saved_shortcut(launch.as_deref().unwrap_or_default())?,
+    };
+    new_launch.push_str(&format!(
+        "{SHORTCUT_FIELD}{},\n}}\n",
+        shortcut_literal(&key)?
+    ));
+
+    let mut changes = Vec::new();
+    if launch.as_deref() != Some(&new_launch) {
+        changes.push(ConfigChange {
+            path: launch_path,
+            old: launch,
+            new: new_launch,
+        });
+    }
+    if managed && module.as_deref() != Some(BINDINGS) {
+        changes.push(ConfigChange {
+            path: module_path,
+            old: module,
+            new: BINDINGS.into(),
+        });
+    }
+    let original = init.as_deref().unwrap_or_default();
+    if !original.lines().any(|line| line.trim() == MARKER) {
+        // Keep a symlinked init.lua in place, as when appending to it.
+        let target = if init.is_some() {
+            path.canonicalize().map_err(|e| e.to_string())?
+        } else {
+            path.to_path_buf()
+        };
+        let new = format!("{original}\n{MARKER}\n");
+        changes.push(ConfigChange {
+            path: target,
+            old: init,
+            new,
+        });
+    }
+    Ok(changes)
+}
+
+fn apply_changes(
+    changes: &[ConfigChange],
+    reload: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut applied = Vec::new();
+    let result = (|| {
+        for change in changes {
+            write_atomic(&change.path, &change.new).map_err(|e| {
+                tr!(
+                    "native.writeShortcutFailed",
+                    path = change.path.display(),
+                    error = e
+                )
+            })?;
+            applied.push(change);
+        }
+        reload()
+    })();
+    if let Err(mut error) = result {
+        for change in applied.into_iter().rev() {
+            let undo = match &change.old {
+                Some(old) => write_atomic(&change.path, old),
+                None => fs::remove_file(&change.path).map_err(|e| e.to_string()),
+            };
+            if let Err(undo) = undo {
+                error.push_str(&tr!(
+                    "native.restoreShortcutFailed",
+                    path = change.path.display(),
+                    error = undo
+                ));
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn config_errors(stdout: &[u8]) -> Option<String> {
@@ -176,7 +320,9 @@ fn config_errors(stdout: &[u8]) -> Option<String> {
 }
 
 fn run_config(cmd: &mut Command) -> Result<(), String> {
-    let out = cmd.output().map_err(|e| format!("无法运行 Rex：{e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| tr!("native.rexStart", error = e))?;
     if let Some(errors) = config_errors(&out.stdout) {
         return Err(errors);
     }
@@ -184,23 +330,49 @@ fn run_config(cmd: &mut Command) -> Result<(), String> {
 }
 
 pub fn install() -> Result<(), String> {
-    install_at(&config_path()?)
+    install_at(&config_path()?, None)
 }
 
-fn install_at(path: &Path) -> Result<(), String> {
+pub fn set(key: &str) -> Result<String, String> {
+    let key = key.trim();
+    let binding = format!("rex.bind({}, \"rcp_ui\")\n", shortcut_literal(key)?);
+    let mut probe = NamedTempFile::new().map_err(|e| e.to_string())?;
+    probe
+        .write_all(binding.as_bytes())
+        .map_err(|e| e.to_string())?;
+    check_config(probe.path()).map_err(|e| tr!("native.shortcutUnsupported", error = e))?;
+    install_at(&config_path()?, Some(key))?;
+    Ok(key.into())
+}
+
+fn check_config(path: &Path) -> Result<(), String> {
+    run_config(super::rex("").args(["config", "check", "--json"]).arg(path))
+}
+
+fn install_at(path: &Path, key: Option<&str>) -> Result<(), String> {
+    let _guard = CONFIG_UPDATE.lock().unwrap();
     if path.exists() {
-        run_config(super::rex("").args(["config", "check", "--json"]).arg(path))
-            .map_err(|e| format!("Rex 现有配置有错误，请先修复 {}：\n{e}", path.display()))?;
+        check_config(path).map_err(|e| {
+            tr!(
+                "native.existingRexConfigInvalid",
+                path = path.display(),
+                error = e
+            )
+        })?;
     }
     let inbox = development_inbox()?;
-    configure(path, inbox.as_deref())
-        .map_err(|e| format!("无法写入快捷键配置 {}：{e}", path.display()))?;
-    run_config(super::rex("").args(["config", "reload", "--json"])).map_err(|e| {
-        format!(
-            "快捷键配置已写入 {}，但 Rex 重载失败：\n{e}",
-            path.display()
-        )
+    let changes = config_changes(path, inbox.as_deref(), key)?;
+    fs::create_dir_all(config_dir(path)?).map_err(|e| e.to_string())?;
+    apply_changes(&changes, || {
+        run_config(super::rex("").args(["config", "reload", "--json"]))
+            .map_err(|e| tr!("native.rexReloadFailed", error = e))
     })
+}
+
+#[cfg(test)]
+fn configure_for_test(path: &Path, inbox: Option<&Path>, key: Option<&str>) {
+    let changes = config_changes(path, inbox, key).unwrap();
+    apply_changes(&changes, || Ok(())).unwrap();
 }
 
 #[test]
@@ -210,12 +382,14 @@ fn install_preserves_existing_configuration() {
     fs::write(&path, "-- my settings").unwrap();
     let module = dir.path().join("rcp_ui.lua");
     fs::write(&module, "-- custom shortcut").unwrap();
-    configure(&path, None).unwrap();
-    configure(&path, None).unwrap();
+    configure_for_test(&path, None, None);
+    configure_for_test(&path, None, None);
     let result = fs::read_to_string(&path).unwrap();
     assert!(result.starts_with("-- my settings\n"));
     assert_eq!(result.matches(MARKER).count(), 1);
     assert_eq!(fs::read_to_string(module).unwrap(), "-- custom shortcut");
+    assert_eq!(current_at(&path).unwrap(), None);
+    assert!(config_changes(&path, None, Some("ctrl+k")).is_err());
 }
 
 #[test]
@@ -223,13 +397,59 @@ fn stock_shortcut_upgrades_and_switches_back_to_installed_app() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("init.lua");
     let module = dir.path().join("rcp_ui.lua");
-    fs::write(&module, LEGACY_BINDINGS.replace("\n", "\r\n")).unwrap();
-    configure(&path, Some(dir.path())).unwrap();
+    let legacy_crlf = LEGACY_BINDINGS.replace("\r\n", "\n").replace("\n", "\r\n");
+    fs::write(&module, legacy_crlf).unwrap();
+    configure_for_test(&path, Some(dir.path()), None);
     assert_eq!(fs::read_to_string(&module).unwrap(), BINDINGS);
     let launch = dir.path().join("rcp_ui_launch.lua");
     assert!(fs::read_to_string(&launch).unwrap().contains("inbox"));
-    configure(&path, None).unwrap();
-    assert_eq!(fs::read_to_string(launch).unwrap(), "return {}\n");
+    configure_for_test(&path, None, None);
+    assert!(!fs::read_to_string(launch).unwrap().contains("inbox"));
+    assert_eq!(
+        current_at(&path).unwrap().as_deref(),
+        Some(DEFAULT_SHORTCUT)
+    );
+}
+
+#[test]
+fn custom_shortcut_upgrades_the_previous_module_and_survives_reenable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let module = dir.path().join("rcp_ui.lua");
+    fs::write(&module, BINDINGS.replace("launch.shortcut or ", "")).unwrap();
+    configure_for_test(&path, None, Some("Ctrl+Alt+[KeyK]"));
+    assert_eq!(fs::read_to_string(module).unwrap(), BINDINGS);
+    configure_for_test(&path, Some(dir.path()), None);
+    assert_eq!(
+        current_at(&path).unwrap().as_deref(),
+        Some("Ctrl+Alt+[KeyK]")
+    );
+    configure_for_test(&path, None, Some(DEFAULT_SHORTCUT));
+    assert_eq!(
+        current_at(&path).unwrap().as_deref(),
+        Some(DEFAULT_SHORTCUT)
+    );
+}
+
+#[test]
+fn failed_reload_restores_the_previous_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    fs::write(&path, "-- my settings\n").unwrap();
+    let changes = config_changes(&path, None, Some("ctrl+k")).unwrap();
+    let reload = || Err("reload failed".into());
+    assert_eq!(
+        apply_changes(&changes, reload).unwrap_err(),
+        "reload failed"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "-- my settings\n");
+    assert!(!dir.path().join("rcp_ui.lua").exists());
+    assert!(!dir.path().join("rcp_ui_launch.lua").exists());
+
+    configure_for_test(&path, None, Some("ctrl+shift+k"));
+    let changes = config_changes(&path, None, Some("ctrl+k")).unwrap();
+    assert!(apply_changes(&changes, reload).is_err());
+    assert_eq!(current_at(&path).unwrap().as_deref(), Some("ctrl+shift+k"));
 }
 
 #[test]
@@ -276,7 +496,7 @@ fn invalid_existing_config_is_not_modified() {
     let path = dir.path().join("init.lua");
     let original = "error('broken existing Rex setting')\n";
     fs::write(&path, original).unwrap();
-    let error = install_at(&path).unwrap_err();
+    let error = install_at(&path, None).unwrap_err();
     assert!(error.contains("broken existing Rex setting"), "{error}");
     assert!(error.contains(path.to_str().unwrap()), "{error}");
     assert_eq!(fs::read_to_string(&path).unwrap(), original);

@@ -4,6 +4,9 @@
   "version": "0.1.0",
   "build": 1,
   "icon": "assets/rcp-ui.png",
+  "window": {
+    "titleBar": { "style": "hidden", "height": 36 }
+  },
   "schemes": [
     "rcp-ui"
   ],
@@ -13,5 +16,8 @@
     }
   },
   "singleInstance": true,
+  "watch": {
+    "ignore": ["target", "ext/rcp-native/target", "dist"]
+  },
   "nsh": "=0.8.0"
 }

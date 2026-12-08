@@ -1,4 +1,5 @@
-import { Text, View, type ViewRef } from "nsh";
+import { t } from "nsh/i18n";
+import { Text, View, type PressEvent, type ViewRef } from "nsh";
 import type { Entry } from "rcp-native";
 import { colors } from "./vendor/theme";
 import { fileAppearance, filePalette, linkIcon } from "./file-icons";
@@ -35,8 +36,11 @@ export function FileGlyph(props: { name: string; file: boolean }) {
 export function FileRow(props: {
   entry: Entry;
   selected: boolean;
-  select: () => void;
+  disabled?: boolean;
+  select: (event: PressEvent) => void;
   enter: () => void;
+  focus?: () => void;
+  blur?: () => void;
   accessibilityLabel?: string;
 }) {
   let row: ViewRef | undefined;
@@ -45,15 +49,20 @@ export function FileRow(props: {
       <View
         role="button"
         focusable
+        disabled={props.disabled}
         ref={(value) => { row = value; }}
         accessibilityLabel={props.accessibilityLabel ?? props.entry.name}
         tooltip={tooltipBubble(props.accessibilityLabel ?? props.entry.name)}
-        accessibilityDescription={fileAppearance(props.entry.name, props.entry.file).label}
+        accessibilityDescription={t(fileAppearance(props.entry.name, props.entry.file).label)}
         accessibilityState={{ selected: props.selected }}
+        onFocus={props.focus}
+        onBlur={props.blur}
         onPress={(event) => {
           row?.focus();
-          props.select();
-          if (event.clickCount === 2 || event.clickCount === 0) props.enter();
+          props.select(event);
+          const { shift, control, platform, alt } = event.modifiers;
+          if (!shift && !control && !platform && !alt
+            && (event.clickCount === 2 || event.clickCount === 0)) props.enter();
         }}
         class="flex-1 flex-row items-center gap-2 rounded-md px-2"
         style={{

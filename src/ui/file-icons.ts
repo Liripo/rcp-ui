@@ -1,3 +1,4 @@
+import type { TranslationKey } from "nsh/i18n";
 import { colorScheme } from "nsh";
 import { File, Folder, Settings, type IconNode } from "./vendor/ui/lib/icons";
 
@@ -67,50 +68,50 @@ const font = line(
   "M3 19 9 4l6 15 M5.5 13h7 M16 12c5-2 5 1 5 3v4 M21 15c-6-1-7 5-2 4",
 );
 
-type Appearance = { label: string; icon: IconNode; tone: Tone };
-const kind = (label: string, icon: IconNode, tone: Tone): Appearance => ({
+type Appearance = { label: TranslationKey; icon: IconNode; tone: Tone };
+const kind = (label: TranslationKey, icon: IconNode, tone: Tone): Appearance => ({
   label,
   icon,
   tone,
 });
-const folderType = kind("目录", Folder, "folder");
-const fallback = kind("文件", File, "neutral");
-const config = kind("配置", Settings, "neutral");
-const shell = kind("Shell", terminal, "green");
-const json = kind("JSON", braces, "purple");
-const doc = kind("文档", textFile, "blue");
-const md = kind("Markdown", markdown, "blue");
-const key = kind("密钥 / 证书", lock, "folder");
+const folderType = kind("fileTypes.folder", Folder, "folder");
+const fallback = kind("fileTypes.file", File, "neutral");
+const config = kind("fileTypes.config", Settings, "neutral");
+const shell = kind("fileTypes.shell", terminal, "green");
+const json = kind("fileTypes.json", braces, "purple");
+const doc = kind("fileTypes.doc", textFile, "blue");
+const md = kind("fileTypes.markdown", markdown, "blue");
+const key = kind("fileTypes.key", lock, "folder");
 const groups: [Appearance, string][] = [
   [md, "md markdown mdown mkd mdx"],
   [
-    kind("视频", video, "purple"),
+    kind("fileTypes.video", video, "purple"),
     "mp4 m4v mov mkv webm avi wmv flv mpg mpeg m2ts",
   ],
-  [kind("音频", sound, "teal"), "mp3 wav m4a flac aac ogg opus aiff wma"],
+  [kind("fileTypes.audio", sound, "teal"), "mp3 wav m4a flac aac ogg opus aiff wma"],
   [
-    kind("图片", picture, "green"),
+    kind("fileTypes.image", picture, "green"),
     "png jpeg jpg gif webp svg bmp avif ico heic tif tiff raw",
   ],
   [
-    kind("压缩包", archive, "folder"),
+    kind("fileTypes.archive", archive, "folder"),
     "zip tar gz gzip tgz bz2 tbz2 xz txz zst rar 7z jar",
   ],
-  [kind("PDF", pdf, "red"), "pdf"],
+  [kind("fileTypes.pdf", pdf, "red"), "pdf"],
   [doc, "doc docx odt rtf epub"],
-  [kind("文本", textFile, "neutral"), "txt log rst"],
-  [kind("表格", table, "green"), "csv tsv xls xlsx ods parquet"],
-  [kind("演示文稿", slide, "red"), "ppt pptx odp keynote"],
+  [kind("fileTypes.text", textFile, "neutral"), "txt log rst"],
+  [kind("fileTypes.spreadsheet", table, "green"), "csv tsv xls xlsx ods parquet"],
+  [kind("fileTypes.slides", slide, "red"), "ppt pptx odp keynote"],
   [json, "json jsonc json5 jsonl ndjson"],
   [config, "toml yaml yml ini conf cfg properties env"],
   [shell, "sh bash zsh fish ksh bat cmd ps1 psm1"],
   [
-    kind("代码", code, "teal"),
+    kind("fileTypes.code", code, "teal"),
     "rs go py r rb pl js jsx ts tsx mjs cjs mts cts lua swift kt kts java c h cpp hpp cs scala php dart html htm css scss less vue svelte xml ipynb",
   ],
-  [kind("数据库", database, "teal"), "sql db sqlite sqlite3 db3 mdb"],
-  [kind("字体", font, "purple"), "ttf otf woff woff2"],
-  [kind("锁文件", lock, "neutral"), "lock"],
+  [kind("fileTypes.database", database, "teal"), "sql db sqlite sqlite3 db3 mdb"],
+  [kind("fileTypes.font", font, "purple"), "ttf otf woff woff2"],
+  [kind("fileTypes.lock", lock, "neutral"), "lock"],
   [key, "pem key pub crt cer p12 pfx"],
 ];
 const extensions = new Map(

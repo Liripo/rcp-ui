@@ -7,17 +7,12 @@ on:
         description: Commit to build for a release
         required: true
         type: string
-  workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
 
 permissions:
   contents: read
 
 concurrency:
   group: desktop-build-${{ github.workflow }}-${{ inputs.ref || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   desktop:

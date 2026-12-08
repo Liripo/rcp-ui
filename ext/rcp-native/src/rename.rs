@@ -1,13 +1,14 @@
 use super::{Pane, picker, sftp, transfer};
+use crate::language::tr;
 use std::path::Path;
 
 fn local(directory: &Path, old: &str, new: &str) -> Result<(), String> {
     if !directory.is_absolute() || !picker::safe_name(old) || !picker::safe_name(new) {
-        return Err("本机不支持此文件名称".into());
+        return Err(tr!("native.unsupportedLocalName"));
     }
     transfer::rename_no_replace(&directory.join(old), &directory.join(new)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
-            "已存在同名文件或文件夹".into()
+            tr!("native.renameConflict")
         } else {
             e.to_string()
         }
@@ -19,7 +20,7 @@ pub fn entry(pane: &Pane, directory: &str, old: &str, new: &str) -> Result<(), S
     for name in [old, new] {
         sftp::child_name(name).map_err(|e| e.to_string())?;
         if name.chars().any(char::is_control) {
-            return Err("名称不能包含控制字符".into());
+            return Err(tr!("native.nameContainsControl"));
         }
     }
     if old == new {
@@ -29,7 +30,7 @@ pub fn entry(pane: &Pane, directory: &str, old: &str, new: &str) -> Result<(), S
         local(Path::new(directory), old, new)
     } else {
         if !directory.starts_with('/') {
-            return Err("需要远端目录的绝对路径".into());
+            return Err(tr!("native.absoluteRemotePath"));
         }
         sftp::rename(&pane.server, directory, old, new)
     }

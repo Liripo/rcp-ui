@@ -1,5 +1,8 @@
-import { cleanup, List, mount, Text, UrlScheme, View } from "nsh";
-import { Application, Window } from "nsh/desktop";
+import { t } from "nsh/i18n";
+import { Clipboard, cleanup, effect, keymap, List, mount, signal, Text, UrlScheme, View, type InputRef, type ViewRef } from "nsh";
+import { TitleBar } from "nsh/base";
+import { Application, Tray, Window } from "nsh/desktop";
+import trayIcon from "./assets/rcp-ui-mark.svg";
 import {
   Dialog,
   DialogContent,
@@ -19,18 +22,16 @@ import {
   ContextMenuItem,
   ContextMenuTrigger,
 } from "./src/ui/vendor/ui/context-menu";
-import { Rex } from "rcp-native";
-import { createPanel, parentPath, type Job, type ActiveTransfer } from "./src/panel";
+import { Rex, type Entry } from "rcp-native";
+import { childPath, createPanel, parentPath } from "./src/panel";
+import { FilePropertiesDialog, type PropertiesTarget } from "./src/file-properties";
+import { TransferQueue } from "./src/transfer-queue";
+import { pending } from "./src/transfers";
 import {
   ArrowDown,
-  ArrowUp,
   Button,
-  CircleCheck,
-  CircleX,
-  Clock,
   colors,
   FileRow,
-  FileGlyph,
   Folder,
   FolderOpen,
   Globe,
@@ -40,70 +41,60 @@ import {
   X,
 } from "./src/ui/controls";
 import { configureTypography } from "./src/ui/typography";
-import { ChevronDown, File } from "./src/ui/vendor/ui/lib/icons";
+import { ChevronDown, Copy, File, Info, Search } from "./src/ui/vendor/ui/lib/icons";
 import { tooltipBubble } from "./src/ui/tooltip";
 import { PathBar } from "./src/ui/path-bar";
+import { PanelSplit } from "./src/ui/panel-split";
+import { Settings, shortcutLabel } from "./src/settings";
+import { createAppearance } from "./src/appearance";
+import { createCloseBehavior } from "./src/close-behavior";
+import { createLanguage } from "./src/language";
+import { ProjectCard } from "./src/project-card";
 
 configureTypography();
 
-function TransferRow(props: { job: Job; control: ActiveTransfer | null; togglePause: () => void }) {
-  const resumable = () => props.control?.phase === "paused" || props.control?.phase === "pausing";
-  const state = () => props.control?.phase === "paused"
-    ? "已暂停"
-    : props.control?.phase === "pausing" ? "暂停中" : props.job.state;
-  const icon = () =>
-    props.job.state === "已完成"
-      ? CircleCheck
-      : props.job.state === "失败"
-        ? CircleX
-        : Clock;
-  return (
-    <View class="flex-row items-center gap-2 px-4 py-1">
-      <FileGlyph name={props.job.name} file={!props.job.folder} />
-      <View class="flex-1">
-        <Text class="line-clamp-1 text-sm text-foreground" tooltip={tooltipBubble(props.job.name)}>
-          {props.job.name}
-        </Text>
-        <View class="flex-row gap-1">
-          <Text class="text-xs text-muted-foreground">
-            {props.job.upload ? "上传" : "下载"}
-          </Text>
-          <Text class="flex-1 text-xs text-muted-foreground">
-            {props.job.detail}
-          </Text>
-        </View>
-      </View>
-      <Text class="text-xs text-muted-foreground">{state()}</Text>
-      <If when={props.job.state === "传输中" && props.control && props.control.phase !== "unavailable"}>
-        <Button
-          size="sm"
-          variant="ghost"
-          accessibilityLabel={`${resumable() ? "继续" : "暂停"}传输 ${props.job.name}`}
-          onPress={props.togglePause}
-        >
-          {resumable() ? "继续" : "暂停"}
-        </Button>
-      </If>
-      <Icon
-        icon={icon()}
-        size={14}
-        tint={
-          props.job.state === "失败"
-            ? colors.destructive
-            : props.job.state === "已完成"
-              ? colors.success
-              : colors.mutedForeground
-        }
-      />
-    </View>
-  );
-}
-
-function Panel(props: { panel: ReturnType<typeof createPanel> }) {
+function Panel(props: {
+  panel: ReturnType<typeof createPanel>;
+  appearance: ReturnType<typeof createAppearance>;
+  language: ReturnType<typeof createLanguage>;
+  closeBehavior: ReturnType<typeof createCloseBehavior>;
+}) {
   const panel = props.panel;
+  const dropping = signal(false);
+  const contextMenu = signal<string | null>(null);
+  const inspection = signal<PropertiesTarget | null>(null);
+  const searchOpen = signal(false);
+  const searchFocused = signal(false);
+  let searchButton: ViewRef | undefined;
+  let searchInput: InputRef | undefined;
+  let focusedEntry = "";
+  effect(() => {
+    panel.directory();
+    panel.searchQuery();
+    focusedEntry = "";
+    contextMenu.set(null);
+  });
   const ready = () => !!panel.directory() && !panel.loading();
   const path = () => panel.directory()?.path ?? "";
-  const entries = () => panel.directory()?.entries ?? [];
+  const connection = () => panel.pane()?.server || (panel.pane() ? t("panel.localRex") : t("panel.disconnected"));
+  const entries = panel.entries;
+  const fileCommandsReady = () => ready() && !inspection() && !panel.renameTarget() && !panel.removeTarget()
+    && !panel.transfers.conflict() && !contextMenu();
+  const searchShortcut = "mod+f";
+  keymap.bind(searchShortcut, openSearch);
+  effect(() => {
+    if (searchOpen() && searchFocused())
+      cleanup(keymap.bind("escape", closeSearch, { when: "always", overFocused: true }));
+  });
+  keymap.bind("mod+a", () => { if (fileCommandsReady()) panel.selectAll(); }, { when: "notEditing" });
+  keymap.bind("delete", () => {
+    if (fileCommandsReady()) panel.beginRemove();
+  }, { when: "notEditing" });
+  keymap.bind("shift+f10", () => {
+    if (!fileCommandsReady()) return;
+    const entry = entries().find(item => item.name === focusedEntry) ?? panel.selected()[0];
+    if (entry) openFileMenu(entry);
+  }, { when: "notEditing" });
   const parent = () => {
     const current = path();
     if (!current) return null;
@@ -111,90 +102,213 @@ function Panel(props: { panel: ReturnType<typeof createPanel> }) {
     const normalized = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
     return normalized(current) === normalized(target) ? null : target;
   };
+  const listStatus = () => {
+    const directory = panel.directory();
+    if (!directory) return "—";
+    const searching = panel.searching();
+    const count = panel.selected().length;
+    const total = entries().length;
+    const summary = searching
+      ? (total === 1 ? t("panel.oneMatch") : t("panel.matchCount", { count: total }))
+      : (total === 1 ? t("panel.oneItem") : t("panel.itemCount", { count: total }));
+    const parts = [summary];
+    if (count) parts.push(t("panel.selectedCount", { count }));
+    if (panel.refreshing()) parts.push(t("panel.refreshing"));
+    if (directory.truncated) parts.push(searching ? t("panel.searchTruncated") : t("panel.truncated"));
+    return parts.join(" · ");
+  };
+
+  function openSearch() {
+    if (!fileCommandsReady()) return;
+    if (searchOpen()) searchInput?.focus();
+    else searchOpen.set(true);
+  }
+
+  function closeSearch() {
+    searchOpen.set(false);
+    searchFocused.set(false);
+    panel.search("");
+    searchButton?.focus();
+  }
+
+  function inspect(entry: Entry) {
+    const pane = panel.pane(), directory = panel.directory();
+    if (pane && directory && ready()) inspection.set({ pane, directory: directory.path, entry });
+  }
+
+  function openFileMenu(entry: Entry) {
+    if (!panel.isSelected(entry.name)) panel.select(entry);
+    contextMenu.set(entry.name);
+  }
+
+  async function copyEntries(entry: Entry) {
+    const selection = panel.isSelected(entry.name) ? panel.selected() : [entry];
+    try {
+      if (await Clipboard.writeText(selection.map(item => childPath(path(), item.name)).join("\n")) === "failed")
+        panel.reportError(t("panel.copyPathError"));
+    } catch (error) {
+      panel.reportError(error);
+    }
+  }
+
   const parentHeader = (
     <If when={parent()}>
       {(target) => (
         <FileRow
           entry={{ name: "..", file: false, symlink: false, size: null }}
-          accessibilityLabel="上一级目录"
+          accessibilityLabel={t("panel.parent")}
           selected={false}
-          select={() => panel.selected.set(null)}
+          disabled={panel.refreshing()}
+          select={panel.clearSelection}
           enter={() => panel.browse(target())}
         />
       )}
     </If>
   );
-  return (
-    <View class="flex-1 bg-background">
-      <View class="flex-row items-center gap-2 border-b border-border px-4 py-3">
-        <Icon icon={FolderOpen} size={19} tint={colors.info} />
-        <Text class="flex-1 text-base text-foreground">
-          文件浏览器
-        </Text>
-        <Icon icon={Globe} size={13} tint={colors.mutedForeground} />
-        <Text class="line-clamp-1 text-xs text-muted-foreground">
-          {panel.pane()?.server || (panel.pane() ? "本机 Rex" : "未连接")}
-        </Text>
-      </View>
-      <View class="flex-row items-center gap-1 px-3 py-2">
+  const toolbar = (
+    <>
+      <TitleBar testID="main-title-bar" class="border-b border-border bg-background">
+        <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2 px-2">
+          <View class="shrink-0" desktop={{ windowDrag: false }}>
+            <ProjectCard />
+          </View>
+          <View class="min-w-0 shrink flex-row items-center gap-1">
+            <View class="shrink-0">
+              <Icon icon={Globe} size={13} tint={colors.mutedForeground} />
+            </View>
+            <Text class="min-w-0 shrink line-clamp-1 text-xs text-muted-foreground" tooltip={tooltipBubble(connection())}>
+              {connection()}
+            </Text>
+            <View class="shrink-0" desktop={{ windowDrag: false }}>
+              <Settings
+                appearance={props.appearance}
+                language={props.language}
+                closeBehavior={props.closeBehavior}
+                current={panel.shortcut()}
+                readError={panel.shortcutReadError()}
+                busy={panel.enabling()}
+                applyShortcut={panel.saveShortcut}
+                conflictPolicy={panel.transfers.policy()}
+                applyConflictPolicy={panel.transfers.selectPolicy}
+              />
+            </View>
+          </View>
+        </View>
+      </TitleBar>
+      <View class="flex-row flex-wrap items-center gap-1 px-3 py-2">
         <Menu>
           <MenuTrigger>
             <Button
               size="sm"
               variant="ghost"
-              icon={ArrowUp}
               disabled={!ready() || panel.picking()}
             >
               <View class="flex-row items-center gap-1">
-                <Text class="text-xs text-foreground">上传</Text>
+                <Text class="text-xs text-foreground">{t("common.upload")}</Text>
                 <Icon icon={ChevronDown} size={12} tint={colors.mutedForeground} />
               </View>
             </Button>
           </MenuTrigger>
           <MenuContent popupStyle={{ minWidth: 160 }}>
-            <MenuItem accessibilityLabel="上传文件" onSelect={() => void panel.upload(false)}>
+            <MenuItem accessibilityLabel={t("panel.uploadFiles")} onSelect={() => void panel.upload(false)}>
               <Icon icon={File} size={14} tint={colors.mutedForeground} />
-              <Text class="text-sm text-foreground">上传文件</Text>
+              <Text class="text-sm text-foreground">{t("panel.uploadFiles")}</Text>
             </MenuItem>
-            <MenuItem accessibilityLabel="上传文件夹" onSelect={() => void panel.upload(true)}>
+            <MenuItem accessibilityLabel={t("panel.uploadFolders")} onSelect={() => void panel.upload(true)}>
               <Icon icon={Folder} size={14} tint={colors.mutedForeground} />
-              <Text class="text-sm text-foreground">上传文件夹</Text>
+              <Text class="text-sm text-foreground">{t("panel.uploadFolders")}</Text>
             </MenuItem>
           </MenuContent>
         </Menu>
         <Button
           size="sm"
           variant="ghost"
-          icon={ArrowDown}
-          disabled={!ready() || !panel.selected() || panel.picking()}
+          disabled={!ready() || !panel.selected().length || panel.picking()}
           onPress={() => void panel.download()}
         >
-          下载
+          {t("common.download")}
+        </Button>
+        <Button size="sm" variant="ghost" disabled={!panel.canRemove()} onPress={panel.beginRemove}>
+          {t("common.delete")}
         </Button>
         <View class="flex-1" />
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!panel.canSyncOnce()}
+          tooltip={tooltipBubble(t("panel.syncHint"))}
+          onPress={panel.syncOnce}
+        >
+          {t("panel.sync")}
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          selected={panel.following()}
+          disabled={!panel.canToggleFollow()}
+          tooltip={tooltipBubble(panel.following() ? t("panel.stopFollowingHint") : t("panel.followHint"))}
+          onPress={panel.toggleFollow}
+        >
+          {panel.following() ? t("panel.stopFollowing") : t("panel.follow")}
+        </Button>
         <IconButton
+          ref={value => { searchButton = value; }}
+          size="sm"
+          icon={Search}
+          expanded={searchOpen()}
+          accessibilityLabel={t("panel.search")}
+          tooltip={tooltipBubble(t("panel.searchTooltip", { shortcut: keymap.label(searchShortcut) }))}
+          disabled={!searchOpen() && !ready()}
+          onPress={() => searchOpen() ? closeSearch() : openSearch()}
+        />
+        <IconButton
+          size="sm"
           icon={RotateCcw}
-          accessibilityLabel="刷新目录"
-          tooltip={tooltipBubble("刷新目录")}
+          accessibilityLabel={t("panel.refresh")}
+          tooltip={tooltipBubble(t("panel.refresh"))}
           hoverStyle={{ backgroundColor: colors.accent, borderColor: colors.border }}
           activeStyle={{ backgroundColor: colors.muted, opacity: 0.75 }}
           disabled={!panel.pane() || panel.loading()}
           onPress={() => (ready() ? panel.browse(path()) : panel.retry())}
         />
       </View>
-      <PathBar pane={panel.pane()} directory={panel.directory()} disabled={!ready()} browse={panel.browse} />
+      <If when={searchOpen()}>
+        <View class="flex-row items-center gap-1 px-3 pb-2">
+          <View class="flex-1">
+            <Input
+              ref={value => { searchInput = value; }}
+              accessibilityLabel={t("panel.searchName")}
+              placeholder={t("panel.searchPlaceholder")}
+              value={panel.searchQuery()}
+              onChange={({ value }) => panel.search(value)}
+              onFocus={() => searchFocused.set(true)}
+              onBlur={() => searchFocused.set(false)}
+              autoFocus
+              selectTextOnFocus
+            />
+          </View>
+          <IconButton size="sm" icon={X} accessibilityLabel={t("panel.closeSearch")}
+            tooltip={tooltipBubble(t("panel.closeSearch"))} onPress={closeSearch} />
+        </View>
+      </If>
+      <PathBar pane={panel.pane()} directory={panel.directory()} disabled={!ready()}
+        browse={panel.browse} jump={panel.jump} />
       <If when={!!panel.notice()}>
         <View class="gap-1 px-4 py-2">
           <Text class="text-sm text-destructive">{panel.notice()}</Text>
-          <If when={!!panel.pane()}>
+          <If when={panel.browseFailed()}>
             <Button size="sm" variant="outline" onPress={panel.retry}>
-              重试
+              {t("common.retry")}
             </Button>
           </If>
         </View>
       </If>
+    </>
+  );
+  const files = (
+    <>
       <If
-        when={panel.loading()}
+        when={panel.loading() && !panel.refreshing()}
         else={
           <If
             when={!!panel.directory()}
@@ -206,125 +320,165 @@ function Panel(props: { panel: ReturnType<typeof createPanel> }) {
                   tint={colors.mutedForeground}
                 />
                 <Text class="text-base text-foreground">
-                  {panel.pane() ? "等待目录连接" : "从 Rex 打开文件"}
+                  {panel.pane() ? t("panel.waiting") : t("panel.openFromRex")}
                 </Text>
-                <Text class="text-sm text-muted-foreground">
-                  在终端面板按 Ctrl + Shift + J
-                </Text>
+                <If when={panel.shortcut()}>
+                  {(key) => (
+                    <Text class="text-sm text-muted-foreground">
+                      {t("panel.openShortcut", { shortcut: shortcutLabel(key()) })}
+                    </Text>
+                  )}
+                </If>
                 <If when={!panel.pane()}>
                   <Button
                     size="sm"
                     variant="outline"
                     busy={panel.enabling()}
-                    disabled={panel.shortcutReady()}
+                    disabled={panel.shortcutReady() || (panel.shortcut() === undefined && !panel.shortcutReadError())}
                     onPress={() => void panel.enable()}
                   >
-                    {panel.shortcutReady() ? "快捷键已启用" : "启用 Rex 快捷键"}
+                    {panel.shortcutReady() ? t("panel.shortcutEnabled") : t("panel.enableShortcut")}
                   </Button>
                 </If>
               </View>
             }
           >
-            <List
-              class="flex-1"
-              each={entries()}
-              keyExtractor={(e) => e.name}
-              header={parentHeader}
-              empty={() => (
-                <View class="p-4">
-                  <Text class="text-sm text-muted-foreground">此目录为空</Text>
-                </View>
-              )}
+            <View
+              class={dropping() ? "flex-1 bg-accent" : "flex-1"}
+              testID="file-list"
+              onFileDragEnter={() => { if (ready() && !panel.picking()) dropping.set(true); }}
+              onFileDragLeave={() => dropping.set(false)}
+              onFileDrop={({ uris }) => {
+                dropping.set(false);
+                void panel.dropUploads(uris);
+              }}
             >
-              {(item) => (
-                <ContextMenu onOpen={() => panel.selected.set(item())}>
-                  <ContextMenuTrigger>
-                    <FileRow
-                      entry={item()}
-                      selected={panel.selected()?.name === item().name}
-                      select={() => panel.selected.set(item())}
-                      enter={() => panel.enter(item())}
-                    />
-                  </ContextMenuTrigger>
-                  <ContextMenuContent popupStyle={{ minWidth: 144 }}>
-                    <ContextMenuItem
-                      testID="download-entry"
-                      accessibilityLabel="下载"
-                      disabled={panel.picking()}
-                      onSelect={() => void panel.download(item())}
-                    >
-                      <Icon icon={ArrowDown} size={14} tint={colors.mutedForeground} />
-                      <Text class="text-sm text-foreground">下载</Text>
-                    </ContextMenuItem>
-                    <ContextMenuItem
-                      accessibilityLabel="重命名"
-                      disabled={panel.picking() || panel.jobs().some(
-                        job => job.state === "等待中" || job.state === "传输中",
-                      )}
-                      onSelect={() => panel.beginRename(item())}
-                    >
-                      <Icon icon={File} size={14} tint={colors.mutedForeground} />
-                      <Text class="text-sm text-foreground">重命名</Text>
-                    </ContextMenuItem>
-                  </ContextMenuContent>
-                </ContextMenu>
-              )}
-            </List>
+              <If when={dropping()}>
+                <Text class="line-clamp-1 px-4 py-2 text-sm text-accent-foreground" accessibilityLiveRegion="polite">
+                  {t("panel.dropTarget", { path: path() })}
+                </Text>
+              </If>
+              <List
+                class="flex-1"
+                each={entries()}
+                keyExtractor={(e) => e.name}
+                header={parentHeader}
+                empty={() => (
+                  <View class="p-4">
+                    <Text class="text-sm text-muted-foreground">
+                      {panel.searching() ? t("panel.noMatches") : t("panel.empty")}
+                    </Text>
+                  </View>
+                )}
+              >
+                {(item) => (
+                  <ContextMenu
+                    open={ready() && contextMenu() === item().name}
+                    onOpenChange={({ open }) => {
+                      if (open && ready()) openFileMenu(item());
+                      else if (contextMenu() === item().name) {
+                        contextMenu.set(null);
+                      }
+                    }}
+                  >
+                    <ContextMenuTrigger>
+                      <FileRow
+                        entry={item()}
+                        selected={panel.isSelected(item().name)}
+                        disabled={panel.refreshing()}
+                        select={({ modifiers }) => panel.select(item(), modifiers)}
+                        enter={() => panel.enter(item())}
+                        focus={() => { focusedEntry = item().name; }}
+                        blur={() => { if (focusedEntry === item().name) focusedEntry = ""; }}
+                      />
+                    </ContextMenuTrigger>
+                    <ContextMenuContent popupStyle={{ minWidth: 144 }}>
+                      <ContextMenuItem
+                        testID="download-entry"
+                        accessibilityLabel={panel.selected().length > 1 ? t("panel.downloadSelected") : t("common.download")}
+                        disabled={panel.picking()}
+                        onSelect={() => void panel.download(item())}
+                      >
+                        <Icon icon={ArrowDown} size={14} tint={colors.mutedForeground} />
+                        <Text class="text-sm text-foreground">
+                          {panel.selected().length > 1 ? t("panel.downloadMany", { count: panel.selected().length }) : t("common.download")}
+                        </Text>
+                      </ContextMenuItem>
+                      <ContextMenuItem accessibilityLabel={t("panel.copyPath")} onSelect={() => void copyEntries(item())}>
+                        <Icon icon={Copy} size={14} tint={colors.mutedForeground} />
+                        <Text class="text-sm text-foreground">{t("panel.copyPath")}</Text>
+                      </ContextMenuItem>
+                      <ContextMenuItem accessibilityLabel={t("panel.properties")} disabled={panel.selected().length > 1}
+                        onSelect={() => inspect(item())}>
+                        <Icon icon={Info} size={14} tint={colors.mutedForeground} />
+                        <Text class="text-sm text-foreground">{t("panel.properties")}</Text>
+                      </ContextMenuItem>
+                      <ContextMenuItem
+                        accessibilityLabel={t("panel.rename")}
+                        disabled={panel.selected().length > 1 || panel.picking() || panel.transfers.jobs().some(pending)}
+                        onSelect={() => panel.beginRename(item())}
+                      >
+                        <Icon icon={File} size={14} tint={colors.mutedForeground} />
+                        <Text class="text-sm text-foreground">{t("panel.rename")}</Text>
+                      </ContextMenuItem>
+                      <ContextMenuItem
+                        accessibilityLabel={t("panel.deleteSelected")}
+                        disabled={!panel.canRemove()}
+                        onSelect={panel.beginRemove}
+                      >
+                        <Icon icon={X} size={14} tint={colors.mutedForeground} />
+                        <Text class="text-sm text-destructive">
+                          {panel.selected().length > 1 ? t("panel.deleteMany", { count: panel.selected().length }) : t("common.delete")}
+                        </Text>
+                      </ContextMenuItem>
+                    </ContextMenuContent>
+                  </ContextMenu>
+                )}
+              </List>
+            </View>
           </If>
         }
       >
         <View class="flex-1 items-center justify-center">
-          <Text class="text-sm text-muted-foreground">正在读取目录…</Text>
+          <Text class="text-sm text-muted-foreground">{t("panel.loading")}</Text>
         </View>
       </If>
       <View class="border-t border-border px-4 py-1">
-        <Text class="text-xs text-muted-foreground">
-          {panel.directory()
-            ? `${entries().length} 项${panel.directory()?.truncated ? " · 仅显示部分结果" : ""}`
-            : "—"}
-        </Text>
+        <Text class="text-xs text-muted-foreground" accessibilityLiveRegion="polite">{listStatus()}</Text>
       </View>
-      <View class="flex-row items-center border-y border-border bg-muted px-4 py-1">
-        <Text class="flex-1 text-sm text-foreground">
-          文件传输
-        </Text>
-        <Text class="text-xs text-muted-foreground">{panel.jobs().length}</Text>
-        <IconButton
-          size="sm"
-          icon={X}
-          accessibilityLabel="清除已结束的任务"
-          disabled={
-            !panel
-              .jobs()
-              .some((job) => job.state === "已完成" || job.state === "失败")
-          }
-          onPress={panel.clearFinished}
-        />
-      </View>
-      <List
-        style={{ height: 100 }}
-        each={panel.jobs()}
-        keyExtractor={(job) => String(job.id)}
-        empty={() => (
-          <View class="px-4 py-3">
-            <Text class="text-xs text-muted-foreground">暂无传输</Text>
-          </View>
+    </>
+  );
+  return (
+    <View class="flex-1 bg-background">
+      {toolbar}
+      <PanelSplit files={files} transfers={<TransferQueue queue={panel.transfers} downloads={panel.downloads()} />} />
+      <FilePropertiesDialog target={inspection()} onClose={() => inspection.set(null)} />
+      <If when={panel.removeTarget()}>
+        {(target) => (
+          <Dialog open onOpenChange={({ open }) => { if (!open) panel.cancelRemove(); }}>
+            <DialogContent
+              accessibilityLabel={t("panel.confirmDelete")}
+              role="alertdialog"
+              closeOnEscape={!panel.removing()}
+              closeOnBackdropPress={false}
+            >
+              <DialogTitle>{target().names.length === 1
+                ? t("panel.deleteSingleTitle")
+                : t("panel.deleteTitle", { count: target().names.length })}</DialogTitle>
+              <Text class="text-sm text-muted-foreground">{target().directory}</Text>
+              <Text class="line-clamp-3 text-sm text-foreground">{target().names.join("、")}</Text>
+              <Text class="text-sm text-muted-foreground">{t("panel.deleteWarning")}</Text>
+              <DialogFooter>
+                <Button size="sm" variant="outline" disabled={panel.removing()} onPress={panel.cancelRemove}>{t("common.cancel")}</Button>
+                <Button size="sm" variant="destructive" busy={panel.removing()}
+                  accessibilityLabel={t("panel.confirmDeleteSelected")} onPress={() => void panel.confirmRemove()}>
+                  {t("common.delete")}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         )}
-      >
-        {(job) => (
-          <TransferRow
-            job={job()}
-            control={panel.activeTransfer()?.id === job().id ? panel.activeTransfer() : null}
-            togglePause={() => void panel.toggleTransferPause(job().id)}
-          />
-        )}
-      </List>
-      <View class="flex-row items-center gap-2 border-t border-border px-3 py-1">
-        <Icon icon={Folder} size={14} tint={colors.mutedForeground} />
-        <Text class="line-clamp-1 flex-1 text-xs text-muted-foreground">
-          {panel.downloads() || "系统下载目录"}
-        </Text>
-      </View>
+      </If>
       <If when={!!panel.renameTarget()}>
         <Dialog
           open
@@ -333,14 +487,14 @@ function Panel(props: { panel: ReturnType<typeof createPanel> }) {
           }}
         >
           <DialogContent
-            accessibilityLabel="重命名"
+            accessibilityLabel={t("panel.rename")}
             animation="none"
             closeOnEscape={!panel.renaming()}
             closeOnBackdropPress={false}
           >
-            <DialogTitle>重命名</DialogTitle>
+            <DialogTitle>{t("panel.rename")}</DialogTitle>
             <Input
-              accessibilityLabel="新名称"
+              accessibilityLabel={t("panel.newName")}
               value={panel.renameName()}
               onChange={({ value }) => panel.renameName.set(value)}
               onSubmit={() => void panel.confirmRename()}
@@ -358,14 +512,14 @@ function Panel(props: { panel: ReturnType<typeof createPanel> }) {
                 disabled={panel.renaming()}
                 onPress={panel.cancelRename}
               >
-                取消
+                {t("common.cancel")}
               </Button>
               <Button
                 busy={panel.renaming()}
                 disabled={!panel.renameName()}
                 onPress={() => void panel.confirmRename()}
               >
-                保存
+                {t("common.save")}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -376,17 +530,44 @@ function Panel(props: { panel: ReturnType<typeof createPanel> }) {
 }
 
 mount(() => {
+  const language = createLanguage();
   const panel = createPanel();
+  const appearance = createAppearance();
+  const closeBehavior = createCloseBehavior();
+  const showMain = () => Window.get("main")?.focus();
+  async function closeMain() {
+    await closeBehavior.loaded;
+    if (closeBehavior.mode() === "quit") {
+      Application.quit();
+      return;
+    }
+    Window.get("settings")?.close();
+    Window.get("main")?.hide();
+  }
+
+  effect(() => {
+    Tray.set(closeBehavior.ready() && closeBehavior.mode() === "tray" ? {
+      icon: trayIcon,
+      tooltip: "RCP UI",
+      menu: [
+        { label: t("panel.openPanel"), onSelect: showMain },
+        { label: t("settings.quit"), onSelect: () => Application.quit() },
+      ],
+    } : null);
+  });
+
   const openLink = (url: string) => {
+    showMain();
+    void appearance.refresh();
     panel.open(url);
-    Window.get("main")?.focus();
   };
   const stopOpen = UrlScheme.on("open", ({ url }) => openLink(url));
+  const stopReopen = Application.on("reopen", showMain);
   const timer = Rex.isDevelopment()
     ? setInterval(() => {
         const url = Rex.developmentLink();
         if (url) openLink(url);
-      }, 150)
+      }, 50)
     : undefined;
   const stopQuit = Application.on("quit", () => {
     clearInterval(timer);
@@ -396,17 +577,22 @@ mount(() => {
   cleanup(() => {
     clearInterval(timer);
     stopOpen();
+    stopReopen();
     stopQuit();
   });
   return (
     <Window
       id="main"
       title="RCP UI"
+      titleBar={{ style: "hidden", height: 36 }}
       defaultSize={{ width: 410, height: 620 }}
       minSize={{ width: 332, height: 440 }}
       restoreBounds
+      closeOnPress={false}
+      onClosePress={() => void closeMain()}
+      onFocusChange={({ focused }) => { if (focused) void appearance.refresh(); }}
     >
-      {() => <Panel panel={panel} />}
+      {() => <Panel panel={panel} appearance={appearance} language={language} closeBehavior={closeBehavior} />}
     </Window>
   );
 });

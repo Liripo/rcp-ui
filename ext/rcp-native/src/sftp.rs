@@ -1,4 +1,9 @@
-use super::{Directory, Entry, connection, transfer_control::Gate};
+use super::{
+    Directory, Entry, connection,
+    transfer::{ConflictPolicy, CopyOutcome},
+    transfer_control::Gate,
+};
+use crate::language::tr;
 use anyhow::{Context, Result, bail, ensure};
 use russh_sftp::{
     client::{SftpSession, error::Error},
@@ -16,7 +21,7 @@ pub(super) fn child_name(name: &str) -> Result<&str> {
         !name.contains(['/', '\\', '\0'])
             && matches!(parts.next(), Some(Component::Normal(_)))
             && parts.next().is_none(),
-        "无效的远端文件名"
+        tr!("native.invalidRemoteFilename")
     );
     Ok(name)
 }
@@ -27,21 +32,54 @@ fn join(parent: &str, name: &str) -> String {
 
 pub fn listing(
     server: &str,
-    path: &str,
     prefix: &str,
+    resolve_path: impl FnOnce() -> std::result::Result<String, String>,
 ) -> std::result::Result<Option<Directory>, String> {
+    let Some(sftp) = connection::RUNTIME
+        .block_on(connection::session(server))
+        .map_err(|e| format!("{e:#}"))?
+    else {
+        return Ok(None);
+    };
+    let requested_path = resolve_path()?;
     connection::RUNTIME
         .block_on(async {
-            let Some(sftp) = connection::session(server).await? else {
-                return Ok(None);
-            };
             let result: Result<Directory> = async {
+                let path = requested_path.as_str();
+                let home_suffix = path
+                    .strip_prefix("~/")
+                    .or_else(|| path.strip_prefix("~\\"))
+                    .or_else(|| (path == "~").then_some(""));
+                let resolved;
+                let path = if let Some(suffix) = home_suffix {
+                    let home =
+                        sftp.canonicalize(".").await?.into_string().map_err(|_| {
+                            anyhow::anyhow!(tr!("native.invalidRemoteHomeEncoding"))
+                        })?;
+                    resolved = if suffix.is_empty() {
+                        home
+                    } else {
+                        join(&home, suffix.trim_start_matches(['/', '\\']))
+                    };
+                    resolved.as_str()
+                } else {
+                    path
+                };
+                let canonical;
+                let path = if path.split('/').any(|part| part == "." || part == "..") {
+                    canonical = sftp.canonicalize(path).await?.into_string().map_err(|_| {
+                        anyhow::anyhow!(tr!("native.invalidRemoteDirectoryEncoding"))
+                    })?;
+                    canonical.as_str()
+                } else {
+                    path
+                };
                 let mut entries = Vec::new();
                 for entry in sftp.read_dir(path).await? {
                     let name = entry
                         .file_name()
                         .into_string()
-                        .map_err(|_| anyhow::anyhow!("文件名不是 UTF-8"))?;
+                        .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))?;
                     child_name(&name)?;
                     if !name.starts_with(prefix) {
                         continue;
@@ -99,12 +137,12 @@ pub fn rename(
         .block_on(async {
             let sftp = connection::session(server)
                 .await?
-                .context("此连接不支持重命名，请使用 SSH/SFTP 连接")?;
+                .context(tr!("native.unsupportedRename"))?;
             let source = join(directory, old);
             let target = join(directory, new);
             let result: Result<()> = async {
                 match sftp.symlink_metadata(&target).await {
-                    Ok(_) => bail!("已存在同名文件或文件夹"),
+                    Ok(_) => bail!(tr!("native.renameConflict")),
                     Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => {}
                     Err(error) => return Err(error.into()),
                 }
@@ -142,7 +180,10 @@ async fn remote_inventory(
     gate: &Gate,
 ) -> Result<Vec<Item>> {
     let root = sftp.metadata(remote).await?;
-    ensure!(root.file_type().is_dir() == folder, "远端文件类型已改变");
+    ensure!(
+        root.file_type().is_dir() == folder,
+        tr!("native.remoteTypeChanged")
+    );
     let mut pending = vec![(remote.to_owned(), local.to_owned(), root)];
     let mut items = Vec::new();
     while let Some((remote, local, attributes)) = pending.pop() {
@@ -154,7 +195,7 @@ async fn remote_inventory(
                     let name = entry
                         .file_name()
                         .into_string()
-                        .map_err(|_| anyhow::anyhow!("文件名不是 UTF-8"))?;
+                        .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))?;
                     child_name(&name)?;
                     pending.push((join(&remote, &name), local.join(&name), entry.metadata()));
                 }
@@ -165,7 +206,7 @@ async fn remote_inventory(
                     .read_link(&remote)
                     .await?
                     .into_string()
-                    .map_err(|_| anyhow::anyhow!("符号链接目标不是 UTF-8"))?;
+                    .map_err(|_| anyhow::anyhow!(tr!("native.invalidLinkTargetEncoding")))?;
                 let directory = match sftp.metadata(&remote).await {
                     Ok(metadata) => metadata.file_type().is_dir(),
                     Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => false,
@@ -173,7 +214,7 @@ async fn remote_inventory(
                 };
                 Kind::Link { target, directory }
             }
-            _ => bail!("不支持传输特殊文件：{remote}"),
+            _ => bail!(tr!("native.specialTransferType", path = remote)),
         };
         items.push(Item {
             local,
@@ -209,7 +250,7 @@ fn local_attributes(metadata: &std::fs::Metadata) -> FileAttributes {
 
 fn local_inventory(local: &Path, remote: &str, folder: bool) -> Result<Vec<Item>> {
     let root = std::fs::metadata(local)?;
-    ensure!(root.is_dir() == folder, "本地文件类型已改变");
+    ensure!(root.is_dir() == folder, tr!("native.localTypeChanged"));
     let mut pending = vec![(local.to_owned(), remote.to_owned(), root)];
     let mut items = Vec::new();
     while let Some((local, remote, metadata)) = pending.pop() {
@@ -219,7 +260,7 @@ fn local_inventory(local: &Path, remote: &str, folder: bool) -> Result<Vec<Item>
                 let name = entry
                     .file_name()
                     .into_string()
-                    .map_err(|_| anyhow::anyhow!("文件名不是 UTF-8"))?;
+                    .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))?;
                 child_name(&name)?;
                 pending.push((
                     entry.path(),
@@ -232,7 +273,7 @@ fn local_inventory(local: &Path, remote: &str, folder: bool) -> Result<Vec<Item>
             let target = std::fs::read_link(&local)?
                 .into_os_string()
                 .into_string()
-                .map_err(|_| anyhow::anyhow!("符号链接目标不是 UTF-8"))?;
+                .map_err(|_| anyhow::anyhow!(tr!("native.invalidLinkTargetEncoding")))?;
             Kind::Link {
                 target,
                 directory: std::fs::metadata(&local).is_ok_and(|m| m.is_dir()),
@@ -240,7 +281,7 @@ fn local_inventory(local: &Path, remote: &str, folder: bool) -> Result<Vec<Item>
         } else if metadata.is_file() {
             Kind::File
         } else {
-            bail!("不支持传输特殊文件：{}", local.display());
+            bail!(tr!("native.specialTransferType", path = local.display()));
         };
         items.push(Item {
             local,
@@ -272,9 +313,12 @@ impl Progress {
         }
     }
     fn report(&self) {
-        super::transfer::report(format!(
-            "{} B / {} B, {} / {} 项",
-            self.bytes, self.total, self.entries, self.count
+        super::transfer::report(tr!(
+            "native.transferProgress",
+            bytes = self.bytes,
+            total = self.total,
+            entries = self.entries,
+            count = self.count
         ));
     }
 }
@@ -300,7 +344,7 @@ async fn stream(
         progress.report();
     }
     writer.flush().await?;
-    ensure!(copied == expected, "源文件在传输时发生变化");
+    ensure!(copied == expected, tr!("native.sourceChanged"));
     Ok(())
 }
 
@@ -358,15 +402,17 @@ async fn download(
                     .create_new(true)
                     .open(&item.local)
                     .await?;
-                stream(
+                let transferred = stream(
                     &mut input,
                     &mut output,
                     item.attributes.len(),
                     &mut progress,
                     gate,
                 )
-                .await?;
-                input.close().await?;
+                .await;
+                let closed = input.close().await;
+                transferred?;
+                closed?;
             }
         }
         progress.entries += 1;
@@ -383,34 +429,144 @@ async fn download(
     Ok(())
 }
 
+async fn remote_kind(sftp: &SftpSession, path: &str) -> Result<Option<FileType>> {
+    match sftp.symlink_metadata(path).await {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(Error::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn compatible_target(kind: FileType, folder: bool) -> bool {
+    if folder {
+        kind.is_dir()
+    } else {
+        kind.is_file() || kind.is_symlink()
+    }
+}
+
+async fn replace_remote_file(
+    sftp: &SftpSession,
+    source: &str,
+    dest: &str,
+    backup: &str,
+) -> Result<()> {
+    if sftp.posix_rename(source, dest).await? {
+        return Ok(());
+    }
+    // Move the old item out of the way only when the replacement is ready.
+    sftp.rename(dest, backup).await?;
+    if let Err(error) = sftp.rename(source, dest).await {
+        if sftp.rename(backup, dest).await.is_err() {
+            return Err(
+                anyhow::Error::new(error).context(tr!("native.originalFileBackup", path = backup))
+            );
+        }
+        return Err(error.into());
+    }
+    sftp.remove_file(backup)
+        .await
+        .context(tr!("native.backupCleanupFailed"))?;
+    Ok(())
+}
+
+async fn merge_remote_directory(
+    sftp: &SftpSession,
+    source: &str,
+    dest: &str,
+    backup: &str,
+) -> Result<()> {
+    let mut directories = vec![(source.to_owned(), dest.to_owned())];
+    let mut moves = Vec::new();
+    while let Some((source, dest)) = directories.pop() {
+        for entry in sftp.read_dir(&source).await? {
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))?;
+            let child = child_name(&name)?;
+            let source = join(&source, child);
+            let dest = join(&dest, child);
+            let folder = entry.file_type().is_dir();
+            match remote_kind(sftp, &dest).await? {
+                None => moves.push((source, dest, false)),
+                Some(kind) if !compatible_target(kind, folder) => {
+                    bail!(tr!("native.typePreventsMerge", path = dest))
+                }
+                Some(_) if folder => directories.push((source, dest)),
+                Some(_) => moves.push((source, dest, true)),
+            }
+        }
+    }
+    for (source, dest, replace) in moves {
+        if replace {
+            replace_remote_file(sftp, &source, &dest, backup).await?;
+        } else {
+            sftp.rename(&source, &dest).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn publish_remote(
+    sftp: &SftpSession,
+    payload: &str,
+    remote: &str,
+    folder: bool,
+    policy: ConflictPolicy,
+    backup: &str,
+) -> Result<CopyOutcome> {
+    let rename_error = match sftp.rename(payload, remote).await {
+        Ok(()) => return Ok(CopyOutcome::Completed),
+        Err(error) => error,
+    };
+    let Some(kind) = remote_kind(sftp, remote).await? else {
+        return Err(rename_error.into());
+    };
+    if let Some(outcome) = policy.conflict(compatible_target(kind, folder)) {
+        return Ok(outcome);
+    }
+    if folder {
+        merge_remote_directory(sftp, payload, remote, backup).await?;
+    } else {
+        replace_remote_file(sftp, payload, remote, backup).await?;
+    }
+    Ok(CopyOutcome::Completed)
+}
+
 async fn upload(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
     folder: bool,
+    policy: ConflictPolicy,
     gate: &Gate,
-) -> Result<()> {
-    match sftp.symlink_metadata(remote).await {
-        Ok(_) => bail!("同名项已存在，已跳过上传"),
-        Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => {}
-        Err(e) => return Err(e.into()),
+) -> Result<CopyOutcome> {
+    if let Some(kind) = remote_kind(sftp, remote).await?
+        && let Some(outcome) = policy.conflict(compatible_target(kind, folder))
+    {
+        return Ok(outcome);
     }
     let token = tempfile::Builder::new().prefix(".rcp-ui-").tempdir()?;
-    let parent = remote.rsplit_once('/').context("远端路径无效")?.0;
+    let parent = remote
+        .rsplit_once('/')
+        .context(tr!("native.invalidRemotePath"))?
+        .0;
     let stage = join(
         parent,
         token
             .path()
             .file_name()
             .and_then(|s| s.to_str())
-            .context("临时路径编码无效")?,
+            .context(tr!("native.invalidTemporaryPath"))?,
     );
     let payload = join(&stage, "payload");
     let items = local_inventory(local, &payload, folder)?;
     let mut progress = Progress::new(&items);
+    gate.checkpoint().await?;
     sftp.create_dir(&stage).await?;
     let mut created = Vec::new();
-    let result: Result<()> = async {
+    let result: Result<CopyOutcome> = async {
         sftp.set_metadata(
             &stage,
             FileAttributes {
@@ -440,15 +596,17 @@ async fn upload(
                         )
                         .await?;
                     created.push(item);
-                    stream(
+                    let transferred = stream(
                         &mut input,
                         &mut output,
                         item.attributes.len(),
                         &mut progress,
                         gate,
                     )
-                    .await?;
-                    output.close().await?;
+                    .await;
+                    let closed = output.close().await;
+                    transferred?;
+                    closed?;
                 }
             }
             progress.entries += 1;
@@ -464,13 +622,36 @@ async fn upload(
             metadata.size = None;
             sftp.set_metadata(&item.remote, metadata).await?;
         }
-        // Standard SFTP rename preserves an existing destination; posix_rename would replace it.
-        gate.checkpoint().await?;
-        sftp.rename(&payload, remote).await?;
-        Ok(())
+        gate.begin_commit().await?;
+        publish_remote(
+            sftp,
+            &payload,
+            remote,
+            folder,
+            policy,
+            &join(&stage, "previous"),
+        )
+        .await
     }
     .await;
-    if result.is_err() {
+    if result.is_err()
+        || remote_kind(sftp, &payload)
+            .await
+            .is_ok_and(|kind| kind.is_some())
+    {
+        for item in &created {
+            if matches!(item.kind, Kind::Directory) {
+                let _ = sftp
+                    .set_metadata(
+                        &item.remote,
+                        FileAttributes {
+                            permissions: Some(0o700),
+                            ..FileAttributes::empty()
+                        },
+                    )
+                    .await;
+            }
+        }
         for item in created.into_iter().rev() {
             let _ = if matches!(item.kind, Kind::Directory) {
                 sftp.remove_dir(&item.remote).await
@@ -482,12 +663,12 @@ async fn upload(
     let cleanup = sftp.remove_dir(&stage).await;
     if let Err(error) = result {
         if cleanup.is_err() {
-            return Err(error.context(format!("上传失败，临时目录未能清理：{stage}")));
+            return Err(error.context(tr!("native.stagingCleanupFailed", path = stage)));
         }
         return Err(error);
     }
-    cleanup.context("文件已上传，但无法清理临时目录")?;
-    Ok(())
+    cleanup.context(tr!("native.uploadCleanupFailed"))?;
+    result
 }
 
 pub fn copy(
@@ -496,24 +677,27 @@ pub fn copy(
     local: &Path,
     remote: &str,
     folder: bool,
+    policy: ConflictPolicy,
     gate: &Gate,
-) -> std::result::Result<bool, String> {
+) -> std::result::Result<Option<CopyOutcome>, String> {
     connection::RUNTIME
         .block_on(async {
             let Some(sftp) = connection::session(server).await? else {
-                return Ok(false);
+                return Ok(None);
             };
             gate.enable_pause();
+            gate.checkpoint().await?;
             let result = if upload_file {
-                upload(&sftp, local, remote, folder, gate).await
+                upload(&sftp, local, remote, folder, policy, gate).await
             } else {
-                download(&sftp, remote, local, folder, gate).await
+                download(&sftp, remote, local, folder, gate)
+                    .await
+                    .map(|()| CopyOutcome::Completed)
             };
             if let Err(error) = &result {
                 connection::failed(server, &sftp, error).await;
             }
-            result?;
-            Ok::<_, anyhow::Error>(true)
+            result.map(Some)
         })
         .map_err(|e| format!("{e:#}"))
 }
@@ -521,6 +705,70 @@ pub fn copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn openssh_asks_then_merges_without_removing_unrelated_files() {
+        use std::{fs, process::Stdio};
+        connection::RUNTIME.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("incoming");
+            let dest = root.path().join("existing");
+            for folder in [&source, &dest] {
+                fs::create_dir_all(folder.join("reports")).unwrap();
+            }
+            fs::write(source.join("reports/latest.txt"), "new").unwrap();
+            fs::write(dest.join("reports/latest.txt"), "old").unwrap();
+            fs::write(dest.join("keep.txt"), "keep").unwrap();
+            let mut child = tokio::process::Command::new("/usr/libexec/sftp-server")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let sftp = SftpSession::new(tokio::io::join(
+                child.stdout.take().unwrap(),
+                child.stdin.take().unwrap(),
+            ))
+            .await
+            .unwrap();
+            let path = dest.to_str().unwrap();
+            let first = upload(
+                &sftp,
+                &source,
+                path,
+                true,
+                ConflictPolicy::Ask,
+                &Gate::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(first, CopyOutcome::Conflict { overwrite: true });
+            assert_eq!(
+                fs::read_to_string(dest.join("reports/latest.txt")).unwrap(),
+                "old"
+            );
+            let second = upload(
+                &sftp,
+                &source,
+                path,
+                true,
+                ConflictPolicy::Overwrite,
+                &Gate::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(second, CopyOutcome::Completed);
+            assert_eq!(
+                fs::read_to_string(dest.join("reports/latest.txt")).unwrap(),
+                "new"
+            );
+            assert_eq!(fs::read_to_string(dest.join("keep.txt")).unwrap(), "keep");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+            let _ = child.kill().await;
+        });
+    }
+
     #[test]
     fn stream_pauses_and_resumes_at_the_same_offset() {
         use std::{

@@ -13,6 +13,115 @@ impl Drop for ConnectionCleanup {
     }
 }
 
+#[cfg(unix)]
+#[test]
+#[ignore = "requires an explicitly selected SSH Rex pane; reads its current directory"]
+fn remote_connections_close_after_abrupt_exit() {
+    use std::{
+        process::{Child, Command},
+        thread,
+        time::Duration,
+    };
+
+    const READY_FILE: &str = "RCP_TEST_CONNECTION_CHILD_READY";
+
+    if let Some(ready) = std::env::var_os(READY_FILE) {
+        let pane = Pane {
+            server: std::env::var("RCP_TEST_SERVER").unwrap(),
+            session: std::env::var("RCP_TEST_SESSION").unwrap(),
+            block: std::env::var("RCP_TEST_BLOCK").unwrap(),
+        };
+        assert!(
+            super::validate(&pane)
+                .unwrap()
+                .and_then(|host| host.sftp_destination())
+                .is_some(),
+            "test requires a single SSH endpoint"
+        );
+        super::terminal_session::bind(Some(&pane));
+        listing(&pane, "", "").unwrap();
+        assert!(super::terminal_session::query(&pane).is_some());
+        std::fs::write(ready, []).unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    struct TestProcess(Child);
+    impl Drop for TestProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn processes() -> Vec<(u32, u32)> {
+        let list = Command::new("ps")
+            .args(["-ax", "-o", "pid=,ppid=,stat="])
+            .output()
+            .unwrap();
+        assert!(list.status.success(), "ps failed");
+        String::from_utf8_lossy(&list.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let pid = fields.next()?.parse().ok()?;
+                let parent = fields.next()?.parse().ok()?;
+                // A zombie has exited and holds no connection.
+                (!fields.next()?.starts_with('Z')).then_some((pid, parent))
+            })
+            .collect()
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let ready = temp.path().join("ready");
+    let mut test = TestProcess(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "live_sftp::remote_connections_close_after_abrupt_exit",
+            ])
+            .env(READY_FILE, &ready)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !ready.exists() {
+        assert!(
+            test.0.try_wait().unwrap().is_none(),
+            "test app exited before connecting"
+        );
+        assert!(Instant::now() < deadline, "test app did not connect");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let app = test.0.id();
+    let running = processes();
+    let mut owned = vec![app];
+    let mut cursor = 0;
+    while let Some(&parent) = owned.get(cursor) {
+        owned.extend(
+            running
+                .iter()
+                .filter_map(|&(pid, ppid)| (ppid == parent).then_some(pid)),
+        );
+        cursor += 1;
+    }
+    assert!(owned.len() >= 3, "Rex and SFTP children must both be alive");
+    test.0.kill().unwrap();
+    test.0.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while processes().iter().any(|(pid, _)| owned.contains(pid)) {
+        assert!(
+            Instant::now() < deadline,
+            "connection processes survived a forced exit"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 impl Drop for RemoteFixture {
     fn drop(&mut self) {
         connection::RUNTIME.block_on(async {
@@ -181,7 +290,7 @@ fn remote_rename_preserves_conflicts_and_directory_contents() {
     put("rename-source", b"original");
     super::rename::entry(&pane, &path, "rename-source", "rename-target").unwrap();
     assert_eq!(get("rename-target"), b"original");
-    let snapshot = super::sftp::listing(&pane.server, &path, "")
+    let snapshot = super::sftp::listing(&pane.server, "", || Ok(path.clone()))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -214,7 +323,7 @@ fn remote_rename_preserves_conflicts_and_directory_contents() {
     put("rename-source/child.md", b"inside");
     super::rename::entry(&pane, &path, "rename-source", "rename-target").unwrap();
     assert_eq!(get("rename-target/child.md"), b"inside");
-    let snapshot = super::sftp::listing(&pane.server, &path, "")
+    let snapshot = super::sftp::listing(&pane.server, "", || Ok(path.clone()))
         .unwrap()
         .unwrap();
     assert_eq!(

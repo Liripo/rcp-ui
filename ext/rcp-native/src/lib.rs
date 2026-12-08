@@ -1,16 +1,21 @@
 //! Desktop bridge for the active Rex terminal and its local file picker.
 mod connection;
+mod language;
 #[cfg(test)]
 mod live_sftp;
 mod picker;
+mod properties;
+mod remove;
 mod rename;
 mod sftp;
 mod shortcut;
+mod terminal_session;
 mod transfer;
 mod transfer_control;
 
+use language::tr;
 use nsh_core::prelude::*;
-use picker::Choice;
+use picker::{BatchChoice, Choice, DroppedUpload};
 use serde::Deserialize;
 use std::{path::PathBuf, process::Command};
 
@@ -55,6 +60,50 @@ pub struct Directory {
     pub entries: Vec<Entry>,
     /// Rex reached its result limit.
     pub truncated: bool,
+}
+
+/// The outcome of a transfer that reached a known final state.
+#[derive(Clone, Debug, PartialEq, JsObject)]
+pub struct CopyResult {
+    /// `completed`, `cancelled`, `skipped`, `conflict` or `failed`.
+    pub state: String,
+    /// Progress at completion or the reason an item was skipped or cancelled.
+    pub detail: String,
+    /// Whether the existing target can be overwritten.
+    pub overwrite: bool,
+    /// The actual saved path when a download was renamed.
+    pub destination: Option<String>,
+}
+
+fn copy_result(
+    outcome: Result<transfer::CopyOutcome, String>,
+    cancelled: bool,
+    completed_detail: String,
+) -> Result<CopyResult, String> {
+    use transfer::CopyOutcome;
+    let (state, detail, overwrite, destination) = match outcome {
+        Ok(CopyOutcome::Completed) => ("completed", completed_detail, false, None),
+        Ok(CopyOutcome::Renamed(path)) => {
+            let detail = tr!("native.copyRenamed", path = &path);
+            ("completed", detail, false, Some(path))
+        }
+        Ok(CopyOutcome::Conflict { overwrite }) => (
+            "conflict",
+            tr!("transfer.destinationExists"),
+            overwrite,
+            None,
+        ),
+        Ok(CopyOutcome::Skipped(detail)) => ("skipped", detail, false, None),
+        Ok(CopyOutcome::Cancelled) => ("cancelled", tr!("native.cancelledTransfer"), false, None),
+        Err(detail) if cancelled => ("cancelled", detail, false, None),
+        Err(detail) => return Err(detail),
+    };
+    Ok(CopyResult {
+        state: state.into(),
+        detail,
+        overwrite,
+        destination,
+    })
 }
 
 fn binary() -> PathBuf {
@@ -136,7 +185,9 @@ fn configure_process(cmd: &mut Command) {
 }
 
 fn output(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = cmd.output().map_err(|e| format!("无法运行 Rex：{e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| tr!("native.rexStart", error = e))?;
     checked_output(out)
 }
 
@@ -171,28 +222,48 @@ fn valid_id(id: &str, kind: &str) -> bool {
         })
 }
 
-fn validate(pane: &Pane) -> Result<(), String> {
+fn validate(pane: &Pane) -> Result<Option<connection::Host>, String> {
     if !valid_id(&pane.session, "session:") || !valid_id(&pane.block, "block:") {
-        return Err("无效的 Rex 会话链接".into());
+        return Err(tr!("native.invalidRexSession"));
     }
     if pane.server.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     // -S also accepts network addresses. Only a label already paired in Rex may come from a link.
-    if connection::known(&pane.server)? {
-        Ok(())
-    } else {
-        Err("Rex 未配对此主机，请在 Remote Hosts 中检查连接".into())
+    connection::paired_host(&pane.server)?
+        .map(Some)
+        .ok_or_else(|| tr!("native.unpairedHost"))
+}
+
+#[derive(Deserialize)]
+struct RexDirectory {
+    path: String,
+    status: String,
+    entries: Option<Vec<Entry>>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+impl RexDirectory {
+    fn checked(self) -> Result<Self, String> {
+        if self.status != "ok" {
+            return Err(tr!(
+                "native.rexRead",
+                path = &self.path,
+                status = &self.status
+            ));
+        }
+        Ok(self)
     }
 }
 
-fn listing(pane: &Pane, path: &str, prefix: &str) -> Result<Directory, String> {
-    let args = serde_json::json!({"files":true,"path":path,"prefix":prefix}).to_string();
-    if !path.is_empty() {
-        if let Some(directory) = sftp::listing(&pane.server, path, prefix)? {
-            return Ok(directory);
-        }
-    }
+fn rex_directory(
+    pane: &Pane,
+    path: &str,
+    prefix: &str,
+    files: bool,
+) -> Result<RexDirectory, String> {
+    let args = serde_json::json!({"files":files,"path":path,"prefix":prefix}).to_string();
     let bytes = output(rex(&pane.server).args([
         "block",
         "call",
@@ -203,21 +274,63 @@ fn listing(pane: &Pane, path: &str, prefix: &str) -> Result<Directory, String> {
         "list_dir",
         &args,
     ]))?;
-    #[derive(Deserialize)]
-    struct Reply {
-        path: String,
-        status: String,
-        entries: Option<Vec<Entry>>,
-        truncated: bool,
+    let reply: RexDirectory =
+        serde_json::from_slice(&bytes).map_err(|e| tr!("native.invalidRexDirectory", error = e))?;
+    reply.checked()
+}
+
+fn terminal_path(pane: &Pane) -> Result<String, String> {
+    let path = match terminal_session::query(pane) {
+        Some(reply) => reply.checked()?,
+        None => rex_directory(pane, "", "/", false)?,
     }
-    let reply: Reply =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Rex 目录响应无效：{e}"))?;
-    if reply.status != "ok" {
-        return Err(format!("无法读取 {} ({})", reply.path, reply.status));
+    .path;
+    if path.is_empty() {
+        return Err(tr!("native.missingTerminalDirectory"));
     }
-    if let Some(directory) = sftp::listing(&pane.server, &reply.path, prefix)? {
+    Ok(path)
+}
+
+fn listing(pane: &Pane, path: &str, prefix: &str) -> Result<Directory, String> {
+    listing_with_terminal_path(pane, path, prefix, || terminal_path(pane))
+}
+
+fn listing_with_terminal_path(
+    pane: &Pane,
+    path: &str,
+    prefix: &str,
+    resolve_path: impl FnOnce() -> Result<String, String>,
+) -> Result<Directory, String> {
+    let home_suffix = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+        .or_else(|| (path == "~").then_some(""));
+    let local_home;
+    let path = if let (true, Some(suffix)) = (pane.server.is_empty(), home_suffix) {
+        let home = dirs::home_dir().ok_or_else(|| tr!("native.missingHome"))?;
+        local_home = if suffix.is_empty() {
+            home
+        } else {
+            home.join(suffix.trim_start_matches(['/', '\\']))
+        };
+        local_home
+            .to_str()
+            .ok_or_else(|| tr!("native.invalidLocalHomeEncoding"))?
+    } else {
+        path
+    };
+    if !pane.server.is_empty()
+        && let Some(directory) = sftp::listing(&pane.server, prefix, || {
+            if path.is_empty() {
+                resolve_path()
+            } else {
+                Ok(path.to_owned())
+            }
+        })?
+    {
         return Ok(directory);
     }
+    let reply = rex_directory(pane, path, prefix, true)?;
     let mut entries = reply.entries.unwrap_or_default();
     if pane.server.is_empty() {
         for entry in &mut entries {
@@ -249,24 +362,51 @@ pub struct Rex;
 
 #[module]
 impl Rex {
-    /// Closes the app's shared SFTP sessions at shutdown.
+    /// Sets the language for native dialogs and diagnostics.
+    pub fn set_language(language: String) {
+        language::select(&language);
+    }
+
+    /// Closes the app's shared connections at shutdown.
     pub fn disconnect() {
         transfer_control::cancel_active();
+        terminal_session::bind(None);
         connection::close();
     }
     /// Verifies the launch context before connecting to its server.
     pub async fn connect(pane: Pane) -> Result<Directory, String> {
         worker(move || {
-            validate(&pane)?;
-            let snapshot = listing(&pane, "", "")?;
-            connection::prepare(&pane.server)?;
-            Ok(snapshot)
+            let host = validate(&pane)?;
+            terminal_session::bind(Some(&pane));
+            if host.and_then(|host| host.sftp_destination()).is_some() {
+                return std::thread::scope(|scope| {
+                    let terminal = scope.spawn(|| terminal_path(&pane));
+                    listing_with_terminal_path(&pane, "", "", || {
+                        terminal
+                            .join()
+                            .map_err(|_| tr!("native.terminalDirectoryFailed"))?
+                    })
+                });
+            }
+            listing(&pane, "", "")
         })
         .await
     }
-    /// Reads a directory of the connected terminal.
+    /// Reads a directory of the connected terminal. An empty path uses its current directory.
     pub async fn list(pane: Pane, path: String) -> Result<Directory, String> {
         worker(move || listing(&pane, &path, "")).await
+    }
+    /// Reads the current working directory reported by the bound Rex terminal.
+    pub async fn terminal_directory(pane: Pane) -> Result<String, String> {
+        worker(move || terminal_path(&pane)).await
+    }
+    /// Reads file metadata for the selected directory entry.
+    pub async fn file_properties(
+        pane: Pane,
+        directory: String,
+        entry: Entry,
+    ) -> Result<properties::FileProperties, String> {
+        worker(move || properties::properties(&pane, &directory, &entry)).await
     }
     /// Renames one entry within its directory without replacing an existing entry.
     pub async fn rename(
@@ -277,6 +417,14 @@ impl Rex {
     ) -> Result<(), String> {
         worker(move || rename::entry(&pane, &directory, &old_name, &new_name)).await
     }
+    /// Removes the named directory entries and returns the failures, if any.
+    pub async fn remove_entries(
+        pane: Pane,
+        directory: String,
+        names: Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        worker(move || remove::entries(&pane, &directory, names)).await
+    }
     /// Opens the desktop's file, folder or Save As dialog. Cancellation returns null.
     pub async fn pick(
         upload: bool,
@@ -286,13 +434,73 @@ impl Rex {
     ) -> Result<Option<Choice>, String> {
         worker(move || picker::choose(upload, folder, &name, &remembered)).await
     }
+    /// Chooses one destination directory for selected remote entries. Cancellation returns null.
+    pub async fn pick_batch_downloads(
+        names: Vec<String>,
+        remembered: String,
+    ) -> Result<Option<BatchChoice>, String> {
+        worker(move || picker::choose_batch(names, &remembered)).await
+    }
+    /// Decodes dropped system file URLs and determines each item's type.
+    pub async fn dropped_uploads(uris: Vec<String>) -> Result<Vec<DroppedUpload>, String> {
+        worker(move || Ok(picker::dropped(uris))).await
+    }
     /// The last local directory if it still exists, otherwise the user's Downloads folder.
     pub fn start_directory(remembered: String) -> String {
         picker::start(&remembered)
     }
+    /// Lists installed font families for the appearance settings.
+    pub async fn installed_fonts() -> Result<Vec<String>, String> {
+        worker(|| {
+            let mut database = fontdb::Database::new();
+            database.load_system_fonts();
+            let mut families = database
+                .faces()
+                .filter_map(|face| face.families.first())
+                .map(|(name, _)| name.trim())
+                .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            families.sort_by_cached_key(|name| name.to_lowercase());
+            families.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+            Ok(families)
+        })
+        .await
+    }
+    /// Reads the local Rex client's macOS appearance setting, if available.
+    pub async fn interface_appearance() -> Option<String> {
+        #[cfg(target_os = "macos")]
+        {
+            worker(|| {
+                let value = output(Command::new("/usr/bin/defaults").args([
+                    "read",
+                    "com.superlogical.rex",
+                    "Workspace.appearance",
+                ]))?;
+                Ok(std::str::from_utf8(&value)
+                    .ok()
+                    .map(str::trim)
+                    .filter(|mode| matches!(*mode, "auto" | "light" | "dark"))
+                    .map(str::to_owned))
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
+    }
     /// Installs the bundled shortcut and reloads the local Rex configuration.
     pub async fn enable_shortcut() -> Result<(), String> {
         worker(shortcut::install).await
+    }
+    /// Reads the saved Rex shortcut, or null when the user manages its Lua script.
+    pub async fn current_shortcut() -> Result<Option<String>, String> {
+        worker(shortcut::current).await
+    }
+    /// Changes the bundled Rex shortcut and reloads it in the local Rex server.
+    pub async fn set_shortcut(key: String) -> Result<String, String> {
+        worker(move || shortcut::set(&key)).await
     }
     /// Whether the app runs inside a NSH development host.
     pub fn is_development() -> bool {
@@ -316,12 +524,63 @@ impl Rex {
         name: String,
         folder: bool,
         existing: String,
-    ) -> Result<(), String> {
+        conflict_policy: String,
+    ) -> Result<CopyResult, String> {
         worker(move || {
+            let policy = transfer::ConflictPolicy::try_from(conflict_policy.as_str())?;
             transfer_control::run(id, |gate| {
-                transfer::copy_with_control(
-                    &pane, upload, &local, &directory, &name, folder, &existing, gate,
-                )
+                let result = transfer::copy_job(
+                    &pane, upload, &local, &directory, &name, folder, &existing, policy, gate,
+                );
+                copy_result(result, gate.is_cancelled(), transfer::progress())
+            })
+        })
+        .await
+    }
+    /// Copies a compatible prefix in one Rex command. Empty slots stay queued. Null means unsupported.
+    pub async fn copy_batch(
+        id: u64,
+        pane: Pane,
+        upload: bool,
+        directory: String,
+        items: Vec<transfer::BatchItem>,
+        conflict_policy: String,
+    ) -> Result<Option<Vec<Option<CopyResult>>>, String> {
+        worker(move || {
+            let policy = transfer::ConflictPolicy::try_from(conflict_policy.as_str())?;
+            transfer_control::run_batch(id, items.iter().map(|item| item.id), |gate| {
+                let results =
+                    transfer::copy_batch(&pane, upload, &directory, &items, policy, gate)?;
+                let cancelled = gate.finish_batch_items();
+                let convert = |outcome| {
+                    copy_result(outcome, gate.is_cancelled(), String::new()).unwrap_or_else(
+                        |detail| CopyResult {
+                            state: "failed".into(),
+                            detail,
+                            overwrite: false,
+                            destination: None,
+                        },
+                    )
+                };
+                if cancelled.is_empty() {
+                    return Ok(
+                        results.map(|results| results.into_iter().map(convert).map(Some).collect())
+                    );
+                }
+                let mut results = results.unwrap_or_default().into_iter();
+                Ok(Some(
+                    items
+                        .iter()
+                        .map(|item| {
+                            let result = results.next();
+                            if cancelled.contains(&item.id) {
+                                Some(convert(Ok(transfer::CopyOutcome::Cancelled)))
+                            } else {
+                                result.map(convert)
+                            }
+                        })
+                        .collect(),
+                ))
             })
         })
         .await
@@ -337,6 +596,10 @@ impl Rex {
     /// Requests pause or resume for the matching active SFTP task.
     pub fn set_transfer_paused(id: u64, paused: bool) -> bool {
         transfer_control::set_paused(id, paused)
+    }
+    /// Requests cancellation of a SFTP task or staged Rex batch member before publication.
+    pub fn cancel_transfer(id: u64) -> bool {
+        transfer_control::cancel(id)
     }
     /// Last byte count reported by the running copy.
     pub fn progress() -> String {

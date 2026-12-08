@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="38 39 180 180">
+  <title>RCP UI</title>
+  <defs>
+    <linearGradient id="folder" x1="172" y1="60" x2="70" y2="193" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFADCC"/>
+      <stop offset="1" stop-color="#EF72A4"/>
+    </linearGradient>
+  </defs>
+  <path fill="#F7C5D9" d="M120 100h74c9 0 16 7 16 16v47c0 9-7 16-16 16h-74Z"/>
+  <path fill="url(#folder)" d="M46 105c0-7 4-11 10-13l7-2 4-13c1-4 6-6 10-4l11 7 8-13c2-4 7-4 10-1l9 10c10-6 21-9 31-7 17 2 28 15 28 27 0 8-5 12-14 12h-20l12 7h26c9 0 16 7 16 16v47c0 9-7 16-16 16H62c-9 0-16-7-16-16Z"/>
+  <ellipse cx="113" cy="101" rx="6" ry="8" fill="#64213F"/>
+  <g fill="none" stroke="#64213F" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M79 136h82m-10-10 10 10-10 10"/>
+    <path d="M161 167H79m10-10-10 10 10 10"/>
+  </g>
+</svg>
