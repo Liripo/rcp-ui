@@ -60,6 +60,12 @@ nsh build
 nsh test
 ```
 
+本机安装了 Rex 时，可用其 Lua 引擎检查快捷键的本地、远端以及开发、安装模式。测试会拦截打开程序和文件写入：
+
+```sh
+rex --autostart=false config check --json tests/shortcut.lua
+```
+
 
 ## 打包安装程序
 

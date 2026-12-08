@@ -10,6 +10,7 @@ use std::{
 use tempfile::NamedTempFile;
 
 const BINDINGS: &str = include_str!("../../../integration/rcp_ui.lua");
+const PREVIOUS_BINDINGS: &str = include_str!("../../../integration/rcp_ui.v0.2.0.lua");
 const LEGACY_BINDINGS: &str = include_str!("../../../integration/rcp_ui.legacy.lua");
 const MARKER: &str = "require(\"rcp_ui\") -- Liripo/rcp-ui";
 const DEFAULT_SHORTCUT: &str = "ctrl+shift+j";
@@ -138,10 +139,12 @@ fn read(path: &Path) -> Result<Option<String>, String> {
 
 fn stock_module(contents: &str) -> bool {
     let contents = contents.replace("\r\n", "\n");
-    let bindings = BINDINGS.replace("\r\n", "\n");
-    contents == bindings
-        || contents == LEGACY_BINDINGS.replace("\r\n", "\n")
-        || contents == bindings.replace("launch.shortcut or ", "")
+    [BINDINGS, PREVIOUS_BINDINGS, LEGACY_BINDINGS]
+        .into_iter()
+        .any(|bindings| {
+            let bindings = bindings.replace("\r\n", "\n");
+            contents == bindings || contents == bindings.replace("launch.shortcut or ", "")
+        })
 }
 
 fn config_dir(path: &Path) -> Result<&Path, String> {
@@ -497,7 +500,11 @@ fn custom_shortcut_upgrades_the_previous_module_and_survives_reenable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("init.lua");
     let module = dir.path().join("rcp_ui.lua");
-    fs::write(&module, BINDINGS.replace("launch.shortcut or ", "")).unwrap();
+    fs::write(
+        &module,
+        PREVIOUS_BINDINGS.replace("launch.shortcut or ", ""),
+    )
+    .unwrap();
     configure_for_test(&path, None, Some("Ctrl+Alt+[KeyK]"));
     assert_eq!(fs::read_to_string(module).unwrap(), BINDINGS);
     configure_for_test(&path, Some(dir.path()), None);
@@ -510,6 +517,24 @@ fn custom_shortcut_upgrades_the_previous_module_and_survives_reenable() {
         current_at(&path).unwrap().as_deref(),
         Some(DEFAULT_SHORTCUT)
     );
+}
+
+#[test]
+fn previous_release_binding_upgrades_and_preserves_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let module = dir.path().join("rcp_ui.lua");
+    fs::write(&module, PREVIOUS_BINDINGS).unwrap();
+    fs::write(
+        dir.path().join("rcp_ui_launch.lua"),
+        launch_config(Some(dir.path()), "ctrl+alt+k").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(current_at(&path).unwrap().as_deref(), Some("ctrl+alt+k"));
+    configure_for_test(&path, Some(dir.path()), None);
+    assert_eq!(fs::read_to_string(module).unwrap(), BINDINGS);
+    assert_eq!(current_at(&path).unwrap().as_deref(), Some("ctrl+alt+k"));
+    assert!(enabled_at(&path, Some(dir.path())).unwrap());
 }
 
 #[test]

@@ -18,6 +18,8 @@ RCP UI supports Windows and macOS. Download the installer for your system from [
 2. To browse remote files, connect to the host through **Remote Hosts** in Rex.
 3. Focus the terminal pane in Rex and press the shortcut shown in the file panel.
 
+The shortcut opens the file panel only from a remote terminal connected through **Remote Hosts**. In local terminals, Rex shows a message asking you to connect to a remote host.
+
 Select the gear on the right side of the title bar to open settings. Select the RCP UI logo on the left for the version and project link. Under **Language**, choose **System**, **简体中文**, or **English**. By default, RCP UI uses the first supported language in your system's preferred list and falls back to Simplified Chinese. The setting applies immediately and persists across launches.
 
 ## Browse, upload, and download
