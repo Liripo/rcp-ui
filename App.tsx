@@ -74,7 +74,7 @@ function Panel(props: {
     focusedEntry = "";
     contextMenu.set(null);
   });
-  const ready = () => !!panel.directory() && !panel.loading();
+  const ready = () => !!panel.pane() && !!panel.directory() && !panel.loading();
   const path = () => panel.directory()?.path ?? "";
   const connection = () => panel.pane()?.server || (panel.pane() ? t("panel.localRex") : t("panel.disconnected"));
   const entries = panel.entries;

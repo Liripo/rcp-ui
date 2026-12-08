@@ -170,6 +170,7 @@
   "panel.stopFollowingHint": "Stop following the terminal directory",
   "panel.sync": "Sync once",
   "panel.syncHint": "Go to the terminal’s current directory",
+  "panel.terminalClosed": "The original Rex terminal has closed. Press the file panel shortcut in a new terminal pane to reconnect.",
   "panel.truncated": "Some items are hidden",
   "panel.uploadFiles": "Upload files",
   "panel.uploadFolders": "Upload folders",

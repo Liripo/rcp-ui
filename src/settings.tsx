@@ -1,6 +1,6 @@
 import { t } from "nsh/i18n";
-import { Image, platform, Scroll, signal, Text, View, type JSX, type KeyEvent, type Point, type ViewRef } from "nsh";
-import { currentWindow, Window } from "nsh/desktop";
+import { Image, platform, Scroll, signal, Text, View, type JSX, type KeyEvent, type ViewRef } from "nsh";
+import { Window } from "nsh/desktop";
 import logo from "../assets/rcp-ui-mark.svg";
 import type { createAppearance } from "./appearance";
 import type { CloseBehavior, createCloseBehavior } from "./close-behavior";
@@ -64,33 +64,21 @@ function recordedShortcut(event: KeyEvent, modifiers: string[]) {
 }
 
 function SettingsTitleBar(props: { busy: boolean; close: () => void }) {
-  const window = currentWindow();
-  let dragOrigin: Point | undefined;
   return (
-    <View class="flex-row items-center border-b border-border pr-3">
-      <View
-        testID="settings-title-bar"
-        class="h-11 flex-1 flex-row items-center gap-2 px-4"
-        onPanStart={() => { dragOrigin = window.state()?.bounds.origin; }}
-        onPanEnd={({ translation, cancelled }) => {
-          const origin = dragOrigin;
-          dragOrigin = undefined;
-          if (origin && !cancelled) {
-            window.setBounds({ origin: { x: origin.x + translation.x, y: origin.y + translation.y } });
-          }
-        }}
-      >
-        <Image src={logo} class="size-5" accessible={false} style={{ pointerEvents: "none" }} />
-        <Text class="text-base text-foreground">{t("settings.title")}</Text>
+    <View testID="settings-title-bar" desktop={{ windowDrag: true }}
+      class="h-12 shrink-0 flex-row items-center gap-2 border-b border-border bg-card pl-4 pr-2">
+      <Image src={logo} class="size-6" accessible={false} style={{ pointerEvents: "none" }} />
+      <Text class="flex-1 text-lg" style={{ color: colors.primary }}>{t("settings.title")}</Text>
+      <View desktop={{ windowDrag: false }}>
+        <IconButton
+          accessibilityLabel={t("settings.close")}
+          tooltip={tooltipBubble(t("settings.close"))}
+          disabled={props.busy}
+          onPress={props.close}
+        >
+          <Icon icon={X} size={18} tint={colors.primary} />
+        </IconButton>
       </View>
-      <IconButton
-        size="sm"
-        icon={X}
-        accessibilityLabel={t("settings.close")}
-        tooltip={tooltipBubble(t("settings.close"))}
-        disabled={props.busy}
-        onPress={props.close}
-      />
     </View>
   );
 }
@@ -199,10 +187,12 @@ export function Settings(props: {
         parent="main"
         open={open()}
         defaultSize={{ width: 400, height: 520 }}
+        minSize={{ width: 400, height: 380 }}
+        restoreBounds
         defaultPosition="parentCenter"
         frame="none"
-        titleBar={{ style: "hidden", height: 44 }}
-        resizable={false}
+        titleBar={{ style: "hidden", height: 48 }}
+        resizable
         movable
         closeOnPress={!busy()}
         closeOnEscape={!busy() && !recording()}
@@ -346,6 +336,8 @@ export function Settings(props: {
                 <Text class="text-sm text-destructive" accessibilityLiveRegion="polite">{error()}</Text>
               </View>
             </If>
+            <View testID="settings-resize-corner" class="absolute bottom-0 right-0 size-3"
+              desktop={{ windowResize: "bottomRight" }} accessible={false} />
           </View>
         )}
       </Window>

@@ -1,12 +1,18 @@
 import { expect, open as openApp, test, type OpenOptions } from "nsh/test";
 import { directorySegments } from "./src/panel";
 
-const open = (entry: string, options?: OpenOptions) => openApp(entry, { locale: "zh-CN", ...options });
+const open = (entry: string, options?: OpenOptions) => openApp(entry, {
+  locale: "zh-CN", ...options,
+  modules: { ...options?.modules, "rcp-native": {
+    "Rex.currentShortcut": "ctrl+shift+j", "Rex.shortcutEnabled": false,
+    ...options?.modules?.["rcp-native"],
+  } },
+});
 
 test("language follows the system and falls back to Chinese", async () => {
-  const english = await openApp("./App.tsx", { platform: "macos", locale: "en-GB" });
+  const english = await open("./App.tsx", { platform: "macos", locale: "en-GB" });
   await english.waitFor("Enable Rex shortcut");
-  const chinese = await openApp("./App.tsx", { platform: "macos", locale: "fr-FR" });
+  const chinese = await open("./App.tsx", { platform: "macos", locale: "fr-FR" });
   await chinese.waitFor("启用 Rex 快捷键");
   await chinese.setLocaleSettings({ languages: ["fr-FR", "en-GB"] });
   await chinese.waitFor("Enable Rex shortcut");
@@ -265,7 +271,7 @@ test("macOS 点选外观立即切换，关闭设置后保留所选外观", async
   await app.press("label:打开设置");
   expect(app.accessibility("label:自动")?.checked).toBe("true");
   await app.press("label:浅色");
-  await app.waitUntil(() => app.spanStyle("设置").color === "#525252ff");
+  await app.waitUntil(() => app.spanStyle("界面语言").color === "#525252ff");
   expect(app.window("settings").state()?.visible).toBe(true);
   await app.press("label:关闭设置");
   await app.waitUntil(() => app.spanStyle(emptyTitle).color === "#525252ff");
@@ -276,7 +282,7 @@ test("macOS 点选外观立即切换，关闭设置后保留所选外观", async
   await reopened.waitUntil(() => reopened.spanStyle(emptyTitle).color === "#525252ff");
   await reopened.press("label:打开设置");
   await reopened.press("label:自动");
-  await reopened.waitUntil(() => reopened.spanStyle("设置").color === "#d4d4d4ff");
+  await reopened.waitUntil(() => reopened.spanStyle("界面语言").color === "#d4d4d4ff");
   await reopened.press("label:关闭设置");
   await reopened.waitUntil(() => reopened.spanStyle(emptyTitle).color === "#d4d4d4ff");
 
@@ -305,7 +311,7 @@ test("读取不到 Rex 外观时跟随系统，Windows 可手动保存深色", a
   await windows.waitUntil(() => windows.spanStyle(emptyTitle).color === "#525252ff");
   await windows.press("label:打开设置");
   await windows.press("label:深色");
-  await windows.waitUntil(() => windows.spanStyle("设置").color === "#d4d4d4ff");
+  await windows.waitUntil(() => windows.spanStyle("界面语言").color === "#d4d4d4ff");
   await windows.press("label:关闭设置");
   await windows.waitUntil(() => windows.spanStyle(emptyTitle).color === "#d4d4d4ff");
   expect(windows.storage().interfaceAppearance).toBe("dark");
@@ -459,6 +465,25 @@ test("连接状态和按钮使用常规字重", async () => {
   await app.waitFor("未连接");
   expect(app.spanStyle("未连接").fontWeight).toBe(400);
   expect(app.spanStyle("启用 Rex 快捷键").fontWeight).toBe(400);
+});
+
+test("设置标题栏在浅色和深色中保持高对比度", async () => {
+  const app = await open("./App.tsx", { platform: "windows" });
+  await app.press("label:打开设置");
+  function luminance(color: string) {
+    const channels = [1, 3, 5].map(offset => parseInt(color.slice(offset, offset + 2), 16) / 255)
+      .map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    return (channels[0] ?? 0) * 0.2126 + (channels[1] ?? 0) * 0.7152 + (channels[2] ?? 0) * 0.0722;
+  }
+  for (const mode of ["浅色", "深色"]) {
+    await app.press(`label:${mode}`);
+    const foreground = app.spanStyle("id:settings-title-bar >> text:设置").color;
+    const background = app.viewStyle("id:settings-title-bar")?.backgroundColor;
+    if (!background) throw new Error("设置标题栏必须有不透明底色");
+    const first = luminance(foreground), second = luminance(background);
+    expect((Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05)).toBeGreaterThanOrEqual(7);
+    expect(app.spanStyle("id:settings-title-bar >> text:设置").fontWeight).toBe(400);
+  }
 });
 
 test("上级目录行支持键盘进入，根目录不显示入口", async () => {
