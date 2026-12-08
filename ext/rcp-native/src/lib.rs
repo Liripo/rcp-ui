@@ -498,6 +498,10 @@ impl Rex {
     pub async fn current_shortcut() -> Result<Option<String>, String> {
         worker(shortcut::current).await
     }
+    /// Whether the saved Rex shortcut configuration targets this app window.
+    pub async fn shortcut_enabled() -> Result<bool, String> {
+        worker(shortcut::enabled).await
+    }
     /// Changes the bundled Rex shortcut and reloads it in the local Rex server.
     pub async fn set_shortcut(key: String) -> Result<String, String> {
         worker(move || shortcut::set(&key)).await

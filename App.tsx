@@ -585,7 +585,7 @@ mount(() => {
       id="main"
       title="RCP UI"
       titleBar={{ style: "hidden", height: 36 }}
-      defaultSize={{ width: 410, height: 620 }}
+      defaultSize={{ width: 500, height: 620 }}
       minSize={{ width: 332, height: 440 }}
       restoreBounds
       closeOnPress={false}

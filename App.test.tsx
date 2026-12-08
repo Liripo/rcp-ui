@@ -56,6 +56,51 @@ test("首次打开时可以找到快捷键", async () => {
   await app.waitFor("在终端面板按 Ctrl + Shift + J");
 });
 
+test("重开窗口时读取已启用的 Rex 快捷键", async () => {
+  const options: OpenOptions = {
+    platform: "windows",
+    modules: {
+      "rcp-native": {
+        "Rex.currentShortcut": "ctrl+alt+k",
+        "Rex.shortcutEnabled": true,
+        "Rex.enableShortcut": () => { throw new Error("已启用时无需重新写入配置"); },
+      },
+    },
+  };
+  const app = await open("./App.tsx", options);
+  await app.waitFor("在终端面板按 Ctrl + Alt + K");
+  expect(app.shows("快捷键已启用")).toBe(true);
+  expect(app.accessibility("role:button[快捷键已启用]")?.disabled).toBe(true);
+
+  const reopened = await open("./App.tsx", { ...options, storage: app.storage() });
+  await reopened.waitFor("在终端面板按 Ctrl + Alt + K");
+  expect(reopened.shows("快捷键已启用")).toBe(true);
+});
+
+test("已保存的 Rex 快捷键仍可启用到当前窗口，失败后可重试", async () => {
+  let attempts = 0;
+  const app = await open("./App.tsx", {
+    platform: "windows",
+    modules: {
+      "rcp-native": {
+        "Rex.currentShortcut": "ctrl+alt+k",
+        "Rex.shortcutEnabled": false,
+        "Rex.enableShortcut": () => {
+          if (++attempts === 1) throw new Error("Rex 配置重载失败");
+        },
+      },
+    },
+  });
+  await app.waitFor("在终端面板按 Ctrl + Alt + K");
+  expect(app.accessibility("role:button[启用 Rex 快捷键]")?.disabled).toBe(false);
+  await app.press("启用 Rex 快捷键");
+  await app.waitFor("Rex 配置重载失败");
+  expect(app.shows("快捷键已启用")).toBe(false);
+  await app.press("启用 Rex 快捷键");
+  await app.waitFor("快捷键已启用");
+  expect(app.accessibility("role:button[快捷键已启用]")?.disabled).toBe(true);
+});
+
 test("主窗口默认收起到系统托盘，重新唤起时保留面板", async () => {
   const app = await open("./App.tsx", { platform: "macos" });
   const main = app.window("main");

@@ -181,12 +181,48 @@ fn current_at(path: &Path) -> Result<Option<String>, String> {
     saved_shortcut(&launch).map(Some)
 }
 
+pub fn enabled() -> Result<bool, String> {
+    let _guard = CONFIG_UPDATE.lock().unwrap();
+    enabled_at(&config_path()?, development_inbox()?.as_deref())
+}
+
+fn enabled_at(path: &Path, inbox: Option<&Path>) -> Result<bool, String> {
+    if !read(path)?.is_some_and(|init| init.lines().any(|line| line.trim() == MARKER)) {
+        return Ok(false);
+    }
+    let dir = config_dir(path)?;
+    let Some(module) = read(&dir.join("rcp_ui.lua"))? else {
+        return Ok(false);
+    };
+    if stock_module(&module) && module.replace("\r\n", "\n") != BINDINGS.replace("\r\n", "\n") {
+        return Ok(false);
+    }
+    let Some(launch) = read(&dir.join("rcp_ui_launch.lua"))? else {
+        return Ok(false);
+    };
+    let expected = launch_config(inbox, &saved_shortcut(&launch)?)?;
+    Ok(launch.replace("\r\n", "\n") == expected)
+}
+
 fn shortcut_literal(key: &str) -> Result<String, String> {
     if key.is_empty() || key.chars().any(char::is_control) {
         return Err(tr!("native.missingShortcut"));
     }
     // With control characters excluded, JSON and Lua share the same string escapes.
     serde_json::to_string(key).map_err(|e| e.to_string())
+}
+
+fn launch_config(inbox: Option<&Path>, key: &str) -> Result<String, String> {
+    let mut launch = String::from("return {\n");
+    if let Some(inbox) = inbox {
+        let path = lua_string(&inbox.to_string_lossy());
+        launch.push_str(&format!("  inbox = {path},\n"));
+    }
+    launch.push_str(&format!(
+        "{SHORTCUT_FIELD}{},\n}}\n",
+        shortcut_literal(key)?
+    ));
+    Ok(launch)
 }
 
 struct ConfigChange {
@@ -214,20 +250,12 @@ fn config_changes(
         ));
     }
 
-    let mut new_launch = String::from("return {\n");
-    if let Some(inbox) = inbox {
-        let path = lua_string(&inbox.to_string_lossy());
-        new_launch.push_str(&format!("  inbox = {path},\n"));
-    }
     // Preserve the saved key when switching between installed and development windows.
     let key = match key {
         Some(key) => key.to_owned(),
         None => saved_shortcut(launch.as_deref().unwrap_or_default())?,
     };
-    new_launch.push_str(&format!(
-        "{SHORTCUT_FIELD}{},\n}}\n",
-        shortcut_literal(&key)?
-    ));
+    let new_launch = launch_config(inbox, &key)?;
 
     let mut changes = Vec::new();
     if launch.as_deref() != Some(&new_launch) {
@@ -376,6 +404,58 @@ fn configure_for_test(path: &Path, inbox: Option<&Path>, key: Option<&str>) {
 }
 
 #[test]
+fn enabled_shortcut_tracks_the_saved_launch_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    let first = dir.path().join("8790");
+    let second = dir.path().join("8791");
+    assert_eq!(
+        current_at(&path).unwrap().as_deref(),
+        Some(DEFAULT_SHORTCUT)
+    );
+    assert!(!enabled_at(&path, None).unwrap());
+
+    configure_for_test(&path, None, Some("ctrl+alt+k"));
+    assert!(enabled_at(&path, None).unwrap());
+    assert!(!enabled_at(&path, Some(&first)).unwrap());
+
+    configure_for_test(&path, Some(&first), None);
+    assert!(enabled_at(&path, Some(&first)).unwrap());
+    assert!(!enabled_at(&path, Some(&second)).unwrap());
+    assert!(!enabled_at(&path, None).unwrap());
+    assert_eq!(current_at(&path).unwrap().as_deref(), Some("ctrl+alt+k"));
+
+    configure_for_test(&path, None, None);
+    let launch = dir.path().join("rcp_ui_launch.lua");
+    fs::write(
+        &launch,
+        fs::read_to_string(&launch).unwrap().replace("\n", "\r\n"),
+    )
+    .unwrap();
+    assert!(enabled_at(&path, None).unwrap());
+    assert!(!enabled_at(&path, Some(&first)).unwrap());
+}
+
+#[test]
+fn incomplete_or_outdated_configuration_is_not_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("init.lua");
+    configure_for_test(&path, None, None);
+
+    fs::write(&path, "-- shortcut removed\n").unwrap();
+    assert!(!enabled_at(&path, None).unwrap());
+    configure_for_test(&path, None, None);
+    fs::remove_file(dir.path().join("rcp_ui.lua")).unwrap();
+    assert!(!enabled_at(&path, None).unwrap());
+    configure_for_test(&path, None, None);
+    fs::write(dir.path().join("rcp_ui.lua"), LEGACY_BINDINGS).unwrap();
+    assert!(!enabled_at(&path, None).unwrap());
+    configure_for_test(&path, None, None);
+    fs::remove_file(dir.path().join("rcp_ui_launch.lua")).unwrap();
+    assert!(!enabled_at(&path, None).unwrap());
+}
+
+#[test]
 fn install_preserves_existing_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("init.lua");
@@ -389,6 +469,7 @@ fn install_preserves_existing_configuration() {
     assert_eq!(result.matches(MARKER).count(), 1);
     assert_eq!(fs::read_to_string(module).unwrap(), "-- custom shortcut");
     assert_eq!(current_at(&path).unwrap(), None);
+    assert!(enabled_at(&path, None).unwrap());
     assert!(config_changes(&path, None, Some("ctrl+k")).is_err());
 }
 

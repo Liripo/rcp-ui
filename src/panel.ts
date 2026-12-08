@@ -170,7 +170,9 @@ export function createPanel() {
 
   async function readShortcut() {
     try {
-      shortcut.set(await Rex.currentShortcut());
+      const [key, enabled] = await Promise.all([Rex.currentShortcut(), Rex.shortcutEnabled()]);
+      shortcut.set(key);
+      shortcutReady.set(enabled);
     } catch (error) {
       shortcutReadError.set(errorMessage(error));
     }
