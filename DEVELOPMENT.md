@@ -62,6 +62,12 @@ nsh build
 nsh test
 ```
 
+本机安装了 Rex 时，可用其 Lua 引擎检查快捷键的本地、远端以及开发、安装模式。测试会拦截打开程序和文件写入：
+
+```sh
+rex --autostart=false config check --json tests/shortcut.lua
+```
+
 
 ## 打包安装程序
 
@@ -74,6 +80,8 @@ nsh test
 ```
 
 脚本从 `nsh.json` 读取版本，在 `dist/` 生成 Windows x64 EXE 安装程序。
+
+安装程序为当前用户注册 `rcp-ui://` 协议，卸载时清理注册。Windows 构建工作流会实际安装和卸载安装包，验证包含空格和中文的安装路径、链接参数和协议清理。
 
 ### macOS DMG
 

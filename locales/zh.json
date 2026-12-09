@@ -171,6 +171,7 @@
   "panel.stopFollowingHint": "停止跟随终端目录",
   "panel.sync": "同步一次",
   "panel.syncHint": "跳到终端当前目录",
+  "panel.terminalClosed": "原 Rex 终端已关闭。请在新的终端面板按快捷键重新关联。",
   "panel.truncated": "仅显示部分结果",
   "panel.uploadFiles": "上传文件",
   "panel.uploadFolders": "上传文件夹",

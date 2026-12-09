@@ -12,6 +12,8 @@ mod shortcut;
 mod terminal_session;
 mod transfer;
 mod transfer_control;
+#[cfg(windows)]
+mod window_activation;
 
 use language::tr;
 use nsh_core::prelude::*;
@@ -369,6 +371,14 @@ pub struct ShortcutState {
 
 #[module]
 impl Rex {
+    /// Completes a user-requested activation after the desktop window is shown.
+    pub async fn activate_main_window() -> Result<bool, String> {
+        #[cfg(windows)]
+        return worker(window_activation::activate).await;
+        #[cfg(not(windows))]
+        Ok(true)
+    }
+
     /// Sets the language for native dialogs and diagnostics.
     pub fn set_language(language: String) {
         language::select(&language);
@@ -532,6 +542,10 @@ impl Rex {
     /// Reads the saved Rex shortcut and whether it is configured for this app.
     pub async fn current_shortcut() -> Result<ShortcutState, String> {
         worker(shortcut::current).await
+    }
+    /// Whether the saved Rex shortcut configuration targets this app window.
+    pub async fn shortcut_enabled() -> Result<bool, String> {
+        worker(shortcut::enabled).await
     }
     /// Changes the bundled Rex shortcut and reloads it in the local Rex server.
     pub async fn set_shortcut(key: String) -> Result<String, String> {

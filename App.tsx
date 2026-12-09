@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import { Clipboard, cleanup, effect, keymap, List, mount, signal, Text, UrlScheme, View, type InputRef, type ViewRef } from "nsh";
+import { Clipboard, cleanup, effect, keymap, List, mount, platform, signal, Text, UrlScheme, View, type InputRef, type ViewRef } from "nsh";
 import { TitleBar } from "nsh/base";
 import { Application, Tray, Window } from "nsh/desktop";
 import trayIcon from "./assets/rcp-ui-mark.svg";
@@ -74,7 +74,7 @@ function Panel(props: {
     focusedEntry = "";
     contextMenu.set(null);
   });
-  const ready = () => !!panel.directory() && !panel.loading();
+  const ready = () => !!panel.pane() && !!panel.directory() && !panel.loading();
   const path = () => panel.directory()?.path ?? "";
   const connection = () => panel.pane()?.server || (panel.pane() ? t("panel.localRex") : t("panel.disconnected"));
   const entries = panel.entries;
@@ -536,6 +536,7 @@ mount(() => {
   function showMain() {
     Rex.setDockIconVisible(true);
     Window.get("main")?.focus();
+    if (platform.os === "windows") void Rex.activateMainWindow().catch(() => {});
   }
   function quitApp() {
     Window.get("settings")?.close();
@@ -597,7 +598,7 @@ mount(() => {
       id="main"
       title="RCP UI"
       titleBar={{ style: "hidden", height: 36 }}
-      defaultSize={{ width: 410, height: 620 }}
+      defaultSize={{ width: 500, height: 620 }}
       minSize={{ width: 332, height: 440 }}
       restoreBounds
       closeOnPress={false}

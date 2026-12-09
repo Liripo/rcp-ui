@@ -28,7 +28,7 @@ rex.action{
   title = "RCP UI · 打开文件面板",
   run = function(ctx)
     if not ctx.server or ctx.server == "" then
-      error("请在远端 Rex 终端中使用此快捷键", 0)
+      error("RCP UI 仅支持远端终端，请先通过 Remote Hosts 连接主机。", 0)
     end
     assert(ctx.session_id and ctx.block_id, "请先选择 Rex 终端面板")
     local url = "rcp-ui://browse?server=" .. encode(ctx.server or "")

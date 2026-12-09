@@ -185,6 +185,18 @@ export function createPanel() {
     }
   }
 
+  function closedTerminal(error: unknown, target: Pane) {
+    if (pane() !== target || !/(?:^|\n)(?:Error:\s*)?(?:block|session) target "[^"\r\n]+" not found\b/i.test(errorMessage(error))) return false;
+    pane.set(null);
+    following.set(false);
+    refreshAfterUpload = false;
+    terminalRequest++;
+    syncingTerminal.set(false);
+    notice.set(t("panel.terminalClosed"));
+    browseFailed.set(false);
+    return true;
+  }
+
   async function load(target: Pane, path: string, options?: {
     from?: "open" | "terminal";
     isCurrent?: () => boolean;
@@ -219,8 +231,10 @@ export function createPanel() {
       return true;
     } catch (error) {
       if (generation === revision && options?.isCurrent?.() !== false) {
-        notice.set(errorMessage(error));
-        browseFailed.set(true);
+        if (!closedTerminal(error, target)) {
+          notice.set(errorMessage(error));
+          browseFailed.set(true);
+        }
       }
       return false;
     } finally {
@@ -255,6 +269,7 @@ export function createPanel() {
       } else if (mode !== "follow" && !browseFailed()) notice.set("");
     } catch (error) {
       if (isCurrent() && generation === directoryRevision) {
+        if (closedTerminal(error, target)) return;
         if (manual) reportError(error);
         else {
           following.set(false);
@@ -288,7 +303,10 @@ export function createPanel() {
   }
 
   async function refreshReopenedPane(target: Pane, request: ReopenRequest) {
-    const path = target.server ? await Rex.terminalDirectory(target).catch(() => "") : "";
+    const path = target.server ? await Rex.terminalDirectory(target).catch(error => {
+      if (reopening === request && generation === request.revision) closedTerminal(error, target);
+      return "";
+    }) : "";
     if (reopening !== request || generation !== request.revision || pane() !== target) return;
     const work = load(target, path, {
       from: "terminal",

@@ -92,6 +92,12 @@ jobs:
       - name: Package Windows
         if: runner.os == 'Windows'
         run: ./release/windows.ps1
+      - name: Verify Windows protocol installation and removal
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Get-Content nsh.json -Raw | ConvertFrom-Json).version
+          ./tests/release/windows-installer.test.ps1 -Installer "dist/rcp-ui-$version-windows-x64-setup.exe"
       - uses: actions/upload-artifact@v7
         with:
           name: rcp-ui-${{ matrix.platform }}

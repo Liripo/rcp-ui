@@ -1,5 +1,5 @@
 import { expect, open as openApp, test, type OpenOptions } from "nsh/test";
-import type { CopyResult, Entry, Rex } from "rcp-native";
+import type { CopyResult, Entry, Pane, Rex } from "rcp-native";
 import { pathFromInput } from "./src/panel";
 
 const open = (entry: string, options?: OpenOptions) => openApp(entry, {
@@ -7,7 +7,12 @@ const open = (entry: string, options?: OpenOptions) => openApp(entry, {
   ...options,
   modules: {
     ...options?.modules,
-    "rcp-native": { "Rex.copyBatch": null, ...options?.modules?.["rcp-native"] },
+    "rcp-native": {
+      "Rex.copyBatch": null,
+      "Rex.currentShortcut": { key: "ctrl+shift+j", configured: false },
+      "Rex.activateMainWindow": async () => true,
+      ...options?.modules?.["rcp-native"],
+    },
   },
 });
 
@@ -133,6 +138,85 @@ test("再次唤起同一远端目录时后台刷新，终端换目录时会跟�
   await app.openWithUrl(url);
   await app.waitFor("other.txt");
   expect(visits).toEqual(["/work", "/other"]);
+});
+
+test("源终端关闭后保留列表、停止操作，并可从新终端重新关联", async () => {
+  let reads = 0;
+  const app = await open("./App.tsx", {
+    platform: "windows", clock: {}, urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": (pane: Pane) => listing(pane.block === "next" ? "/next" : "/work"),
+      "Rex.terminalDirectory": () => {
+        reads++;
+        throw new Error('Error: block target "test" not found');
+      },
+    } },
+  });
+  await app.waitFor("sample.txt");
+  await app.press("持续跟随");
+  expect(app.shows("原 Rex 终端已关闭。请在新的终端面板按快捷键重新关联。")).toBe(true);
+  expect(app.shows("sample.txt")).toBe(true);
+  expect(app.enabled("同步一次")).toBe(false);
+  expect(app.enabled("持续跟随")).toBe(false);
+  expect(app.enabled("label:刷新目录")).toBe(false);
+  expect(app.texts().some(text => text.includes("block target"))).toBe(false);
+  await app.wait(5000);
+  expect(reads).toBe(1);
+  await app.openWithUrl("rcp-ui://browse?server=lab&session=test&block=next");
+  await app.waitFor("label:展开 /next 的子目录");
+  expect(app.enabled("同步一次")).toBe(true);
+  expect(app.shows("原 Rex 终端已关闭。请在新的终端面板按快捷键重新关联。")).toBe(false);
+});
+
+test("刷新时发现源终端关闭，不重复重试旧窗口", async () => {
+  const app = await open("./App.tsx", {
+    platform: "windows", urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work"),
+      "Rex.list": () => { throw new Error('Error: session target "test" not found'); },
+    } },
+  });
+  await app.waitFor("sample.txt");
+  await app.press("label:刷新目录");
+  await app.waitFor("原 Rex 终端已关闭。请在新的终端面板按快捷键重新关联。");
+  expect(app.shows("sample.txt")).toBe(true);
+  expect(app.shows("重试")).toBe(false);
+  expect(app.enabled("上传")).toBe(false);
+  expect(app.enabled("label:刷新目录")).toBe(false);
+});
+
+test("快捷键再次唤起时发现源终端关闭，保留列表并停止刷新", async () => {
+  let listCalls = 0;
+  const app = await open("./App.tsx", {
+    platform: "macos", urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work"),
+      "Rex.terminalDirectory": () => { throw new Error('Error: block target "test" not found'); },
+      "Rex.list": () => { listCalls++; return listing("/other"); },
+    } },
+  });
+  await app.waitFor("sample.txt");
+  await app.openWithUrl(url);
+  await app.waitFor("原 Rex 终端已关闭。请在新的终端面板按快捷键重新关联。");
+  expect(app.shows("sample.txt")).toBe(true);
+  expect(app.enabled("label:刷新目录")).toBe(false);
+  expect(listCalls).toBe(0);
+});
+
+test("普通目录或连接错误不会解除终端关联", async () => {
+  const app = await open("./App.tsx", {
+    platform: "windows", urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work"),
+      "Rex.list": () => { throw new Error('File "notes.txt" not found'); },
+      "Rex.terminalDirectory": "/work",
+    } },
+  });
+  await app.waitFor("sample.txt");
+  await app.press("label:刷新目录");
+  await app.waitFor('File "notes.txt" not found');
+  expect(app.shows("重试")).toBe(true);
+  expect(app.enabled("同步一次")).toBe(true);
 });
 
 test("路径输入、单次终端同步与持续跟随分别工作", async () => {
