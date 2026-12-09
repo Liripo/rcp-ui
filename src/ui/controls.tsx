@@ -1,9 +1,10 @@
 import { t } from "nsh/i18n";
 import { Text, View, type PressEvent, type ViewRef } from "nsh";
+import { Checkbox, Progress } from "nsh/base";
 import type { Entry } from "rcp-native";
-import { colors } from "./vendor/theme";
+import { colors, focusRing } from "./vendor/theme";
 import { fileAppearance, filePalette, linkIcon } from "./file-icons";
-import { Icon } from "./vendor/ui/lib/icons";
+import { Check, Icon } from "./vendor/ui/lib/icons";
 import { fileSize } from "./file-size";
 import { tooltipBubble } from "./tooltip";
 
@@ -22,6 +23,37 @@ export {
   X,
 } from "./vendor/ui/lib/icons";
 export { colors };
+
+export function CheckboxOption(props: { label: string; checked: boolean; change: (checked: boolean) => void }) {
+  return (
+    <Checkbox
+      class="min-h-6 flex-row items-center gap-2 rounded-sm"
+      accessibilityLabel={props.label}
+      checked={props.checked}
+      onChange={({ checked }) => props.change(checked)}
+      hoverStyle={{ backgroundColor: colors.muted }}
+      activeStyle={{ backgroundColor: colors.accent }}
+      focusVisibleStyle={focusRing()}
+      indicatorClass="size-4 items-center justify-center rounded border border-muted-foreground"
+      indicatorStyle={props.checked ? { backgroundColor: colors.primary, borderColor: colors.primary } : undefined}
+      indicator={props.checked ? <Icon icon={Check} size={12} tint={colors.primaryForeground} /> : undefined}
+    >
+      <Text class="min-w-0 flex-1 text-xs text-foreground">{props.label}</Text>
+    </Checkbox>
+  );
+}
+
+export function TransferProgressBar(props: { label: string; value: number }) {
+  return (
+    <Progress
+      accessibilityLabel={props.label}
+      value={props.value}
+      trackClass="h-1 w-full overflow-hidden rounded-full bg-accent"
+      indicatorClass="h-full rounded-full bg-ring"
+    />
+  );
+}
+
 export function FileGlyph(props: { name: string; file: boolean }) {
   const appearance = () => fileAppearance(props.name, props.file);
   return (

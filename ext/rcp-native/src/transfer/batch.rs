@@ -1,6 +1,6 @@
 use super::{
-    ConflictPolicy, CopyOutcome, LocalKind, literal, local_kind, publish_local, remote_path,
-    report, rex_copy_sources,
+    ConflictPolicy, CopyOutcome, CopyProgress, LocalKind, literal, local_kind, publish_local,
+    remote_path, report, rex_copy_sources,
 };
 use crate::{Pane, connection, language::tr, picker, transfer_control::Gate};
 use nsh_core::prelude::JsObject;
@@ -41,7 +41,7 @@ pub fn copy_batch(
     policy: ConflictPolicy,
     gate: &Gate,
 ) -> Result<Option<Vec<Result<CopyOutcome, String>>>, String> {
-    report(String::new());
+    report(CopyProgress::default());
     let local_server = pane.server.is_empty();
     // The remote Rex upload path has no private staging directory we can publish from.
     if upload && !local_server {

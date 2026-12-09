@@ -82,6 +82,13 @@ fn destination(endpoint: &str) -> Option<String> {
 }
 
 pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
+    session_with_host(server, None).await
+}
+
+pub(super) async fn session_with_host(
+    server: &str,
+    validated_host: Option<&Host>,
+) -> Result<Option<Arc<SftpSession>>> {
     if server.is_empty() {
         return Ok(None);
     }
@@ -92,13 +99,17 @@ pub async fn session(server: &str) -> Result<Option<Arc<SftpSession>>> {
         }
         sessions.remove(server);
     }
-    let host = hosts()?
-        .hosts
-        .into_iter()
-        .find(|h| h.host.label == server)
-        .context(tr!("native.unknownRexHost"))?
-        .host;
-    let Some(destination) = host.sftp_destination() else {
+    let destination = match validated_host.filter(|host| host.label == server) {
+        Some(host) => host.sftp_destination(),
+        None => hosts()?
+            .hosts
+            .into_iter()
+            .find(|entry| entry.host.label == server)
+            .context(tr!("native.unknownRexHost"))?
+            .host
+            .sftp_destination(),
+    };
+    let Some(destination) = destination else {
         return Ok(None);
     };
     let mut errors = tempfile::tempfile()?;

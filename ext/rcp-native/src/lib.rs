@@ -7,6 +7,7 @@ mod picker;
 mod properties;
 mod remove;
 mod rename;
+mod reveal;
 mod sftp;
 mod shortcut;
 mod terminal_session;
@@ -293,13 +294,14 @@ fn terminal_path(pane: &Pane) -> Result<String, String> {
 }
 
 fn listing(pane: &Pane, path: &str, prefix: &str) -> Result<Directory, String> {
-    listing_with_terminal_path(pane, path, prefix, || terminal_path(pane))
+    listing_with_terminal_path(pane, path, prefix, None, || terminal_path(pane))
 }
 
 fn listing_with_terminal_path(
     pane: &Pane,
     path: &str,
     prefix: &str,
+    validated_host: Option<&connection::Host>,
     resolve_path: impl FnOnce() -> Result<String, String>,
 ) -> Result<Directory, String> {
     let home_suffix = path
@@ -321,7 +323,7 @@ fn listing_with_terminal_path(
         path
     };
     if !pane.server.is_empty()
-        && let Some(directory) = sftp::listing(&pane.server, prefix, || {
+        && let Some(directory) = sftp::listing(&pane.server, prefix, validated_host, || {
             if path.is_empty() {
                 resolve_path()
             } else {
@@ -423,17 +425,18 @@ impl Rex {
         worker(move || {
             let host = validate(&pane)?;
             terminal_session::bind(Some(&pane));
-            if host.and_then(|host| host.sftp_destination()).is_some() {
+            let host = host.as_ref();
+            if host.and_then(connection::Host::sftp_destination).is_some() {
                 return std::thread::scope(|scope| {
                     let terminal = scope.spawn(|| terminal_path(&pane));
-                    listing_with_terminal_path(&pane, "", "", || {
+                    listing_with_terminal_path(&pane, "", "", host, || {
                         terminal
                             .join()
                             .map_err(|_| tr!("native.terminalDirectoryFailed"))?
                     })
                 });
             }
-            listing(&pane, "", "")
+            listing_with_terminal_path(&pane, "", "", host, || terminal_path(&pane))
         })
         .await
     }
@@ -485,6 +488,10 @@ impl Rex {
         remembered: String,
     ) -> Result<Option<BatchChoice>, String> {
         worker(move || picker::choose_batch(names, &remembered)).await
+    }
+    /// Selects the downloaded file or folder in the local file manager.
+    pub async fn reveal_download(path: String) -> Result<(), String> {
+        worker(move || reveal::download(std::path::Path::new(&path))).await
     }
     /// Decodes dropped system file URLs and determines each item's type.
     pub async fn dropped_uploads(uris: Vec<String>) -> Result<Vec<DroppedUpload>, String> {
@@ -653,6 +660,11 @@ impl Rex {
     /// Last byte count reported by the running copy.
     pub fn progress() -> String {
         transfer::progress()
+    }
+
+    /// Last byte counts and display status reported by the running copy.
+    pub fn copy_progress() -> transfer::CopyProgress {
+        transfer::copy_progress()
     }
 }
 

@@ -5,6 +5,7 @@ use super::{
 };
 use crate::language::tr;
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use russh_sftp::{
     client::{SftpSession, error::Error},
     protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
@@ -14,6 +15,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const LINK_METADATA_CONCURRENCY: usize = 8;
 
 pub(super) fn child_name(name: &str) -> Result<&str> {
     let mut parts = Path::new(name).components();
@@ -30,13 +33,70 @@ fn join(parent: &str, name: &str) -> String {
     format!("{}/{}", parent.trim_end_matches('/'), name)
 }
 
-pub fn listing(
+async fn read_entries(sftp: &SftpSession, path: &str, prefix: &str) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    // Only links need requests. Keep their original positions and report errors in directory order.
+    let links = sftp.read_dir(path).await?.filter_map(|entry| {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))
+            .and_then(|name| {
+                child_name(&name)?;
+                Ok(name)
+            });
+        let name = match name {
+            Ok(name) => name,
+            Err(error) => return Some(Err(error)),
+        };
+        if !name.starts_with(prefix) {
+            return None;
+        }
+        let kind = entry.file_type();
+        let symlink = kind.is_symlink();
+        let file = !kind.is_dir();
+        let link = symlink.then(|| Ok((entries.len(), join(path, &name))));
+        entries.push(Entry {
+            name,
+            file,
+            symlink,
+            size: if file && !symlink {
+                entry.metadata().size
+            } else {
+                None
+            },
+        });
+        link
+    });
+    let targets = stream::iter(links)
+        .map(|link| async move {
+            let (index, target) = link?;
+            let (file, size) = match sftp.metadata(target).await {
+                Ok(attrs) if attrs.file_type().is_dir() => (false, None),
+                Ok(attrs) => (true, attrs.size),
+                Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => (true, None),
+                Err(error) => return Err(error.into()),
+            };
+            Ok::<_, anyhow::Error>((index, file, size))
+        })
+        .buffered(LINK_METADATA_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+    for (index, file, size) in targets {
+        entries[index].file = file;
+        entries[index].size = size;
+    }
+    Ok(entries)
+}
+
+pub(super) fn listing(
     server: &str,
     prefix: &str,
+    validated_host: Option<&connection::Host>,
     resolve_path: impl FnOnce() -> std::result::Result<String, String>,
 ) -> std::result::Result<Option<Directory>, String> {
     let Some(sftp) = connection::RUNTIME
-        .block_on(connection::session(server))
+        .block_on(connection::session_with_host(server, validated_host))
         .map_err(|e| format!("{e:#}"))?
     else {
         return Ok(None);
@@ -74,43 +134,7 @@ pub fn listing(
                 } else {
                     path
                 };
-                let mut entries = Vec::new();
-                for entry in sftp.read_dir(path).await? {
-                    let name = entry
-                        .file_name()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!(tr!("native.invalidFilenameEncoding")))?;
-                    child_name(&name)?;
-                    if !name.starts_with(prefix) {
-                        continue;
-                    }
-                    let symlink = entry.file_type().is_symlink();
-                    let attributes = if symlink {
-                        match sftp.metadata(join(path, &name)).await {
-                            Ok(metadata) => Some(metadata),
-                            Err(Error::Status(s)) if s.status_code == StatusCode::NoSuchFile => {
-                                None
-                            }
-                            Err(e) => return Err(e.into()),
-                        }
-                    } else {
-                        Some(entry.metadata())
-                    };
-                    let file = attributes
-                        .as_ref()
-                        .is_none_or(|attrs| !attrs.file_type().is_dir());
-                    let size = if file {
-                        attributes.and_then(|attrs| attrs.size)
-                    } else {
-                        None
-                    };
-                    entries.push(Entry {
-                        name,
-                        file,
-                        symlink,
-                        size,
-                    });
-                }
+                let mut entries = read_entries(&sftp, path, prefix).await?;
                 entries.sort_by_cached_key(|e| (e.file, e.name.to_lowercase(), e.name.clone()));
                 Ok(Directory {
                     path: path.into(),
@@ -313,13 +337,17 @@ impl Progress {
         }
     }
     fn report(&self) {
-        super::transfer::report(tr!(
-            "native.transferProgress",
-            bytes = self.bytes,
-            total = self.total,
-            entries = self.entries,
-            count = self.count
-        ));
+        super::transfer::report(super::transfer::CopyProgress {
+            detail: tr!(
+                "native.transferProgress",
+                bytes = self.bytes,
+                total = self.total,
+                entries = self.entries,
+                count = self.count
+            ),
+            bytes: Some(self.bytes),
+            total: Some(self.total),
+        });
     }
 }
 

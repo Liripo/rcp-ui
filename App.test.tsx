@@ -469,7 +469,7 @@ test("从 Rex 进入目录，选择文件并下载", async () => {
         "Rex.connect": parent,
         "Rex.list": child,
         "Rex.copy": null,
-        "Rex.progress": "128 B / 128 B",
+        "Rex.copyProgress": { detail: "2097152 B / 2097152 B, 1 / 1 项", bytes: 2097152, total: 2097152 },
         "Rex.startDirectory": "/Downloads",
         "Rex.pick": {
           paths: ["/Downloads/local-name.txt"],
@@ -486,7 +486,7 @@ test("从 Rex 进入目录，选择文件并下载", async () => {
   await app.press("sample.txt");
   await app.press("下载");
   await app.waitFor("已完成");
-  await app.waitFor("128 B / 128 B");
+  await app.waitFor("2.0 MB / 2.0 MB");
 });
 
 test("文件行右侧显示大小，目录与未知大小显示横线", async () => {
@@ -660,7 +660,6 @@ test("选择器分别记住两次传输的目录，取消保留原记录", async
         "Rex.connect": listing,
         "Rex.list": listing,
         "Rex.startDirectory": "/Downloads",
-        "Rex.progress": "",
         "Rex.pick": (
           upload: boolean,
           _folder: boolean,

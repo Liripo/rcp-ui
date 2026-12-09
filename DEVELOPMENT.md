@@ -99,7 +99,17 @@ Intel：
 ./release/macos.sh x86_64
 ```
 
-省略架构参数时，脚本使用本机架构。输出的 DMG 位于 `dist/`，包含应用和 **Applications** 快捷方式。脚本会补入第三方许可、重新签名应用，并验证磁盘映像。
+省略架构参数时，脚本使用本机架构。输出的 DMG 位于 `dist/`，包含应用和 **Applications** 快捷方式。脚本会精简可执行文件的符号、补入第三方许可，再对应用做临时签名并验证磁盘映像。
+
+正式分发时，在钥匙串中安装带私钥的 **Developer ID Application** 证书，并用 `xcrun notarytool store-credentials` 保存公证凭证。运行打包脚本时提供签名身份和已保存的凭证名称。
+
+```sh
+RCP_UI_MACOS_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+RCP_UI_MACOS_NOTARY_PROFILE="rcp-ui" \
+./release/macos.sh arm64
+```
+
+设置签名身份后，脚本会为应用启用 Hardened Runtime，并对应用和 DMG 进行正式签名。设置公证凭证名称后，脚本还会提交 DMG，在 Apple 公证通过并附上票据后将产物移入 `dist/`。
 
 ## 发布版本
 

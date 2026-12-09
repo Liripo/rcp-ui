@@ -1,6 +1,6 @@
 [package]
 name = "rcp-native"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 publish = false
 
@@ -9,6 +9,7 @@ publish = false
 nsh-core = "=0.8.0"
 dirs = "6"
 fontdb = { version = "=0.24.0", default-features = false, features = ["memmap"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -18,7 +19,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "time", "process", "io-u
 anyhow = "1"
 url = "2.5"
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6"

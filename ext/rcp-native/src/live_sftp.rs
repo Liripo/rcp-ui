@@ -290,7 +290,7 @@ fn remote_rename_preserves_conflicts_and_directory_contents() {
     put("rename-source", b"original");
     super::rename::entry(&pane, &path, "rename-source", "rename-target").unwrap();
     assert_eq!(get("rename-target"), b"original");
-    let snapshot = super::sftp::listing(&pane.server, "", || Ok(path.clone()))
+    let snapshot = super::sftp::listing(&pane.server, "", None, || Ok(path.clone()))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -323,7 +323,7 @@ fn remote_rename_preserves_conflicts_and_directory_contents() {
     put("rename-source/child.md", b"inside");
     super::rename::entry(&pane, &path, "rename-source", "rename-target").unwrap();
     assert_eq!(get("rename-target/child.md"), b"inside");
-    let snapshot = super::sftp::listing(&pane.server, "", || Ok(path.clone()))
+    let snapshot = super::sftp::listing(&pane.server, "", None, || Ok(path.clone()))
         .unwrap()
         .unwrap();
     assert_eq!(

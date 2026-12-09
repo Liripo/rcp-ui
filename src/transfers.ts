@@ -1,5 +1,5 @@
 import { signal, Storage } from "nsh";
-import { Rex, type CopyResult, type Pane } from "rcp-native";
+import { Rex, type CopyProgress, type CopyResult, type Pane } from "rcp-native";
 
 export type TransferRequest = {
   pane: Pane;
@@ -18,9 +18,10 @@ export const conflictPolicies = [
 ] as const;
 export type ConflictPolicy = typeof conflictPolicies[number]["value"];
 type CopyPolicy = ConflictPolicy | "rename";
-type ConflictAction = "skip" | "overwrite" | "overwrite-batch" | "rename" | "cancel";
-type Batch = { policy: ConflictPolicy; canGroup: boolean };
+type ConflictAction = "skip" | "overwrite" | "rename" | "cancel";
+type Batch = { policy: CopyPolicy; canGroup: boolean };
 const COPY_BATCH_LIMIT = 32;
+const applyConflictToBatchKey = "applyConflictToBatch";
 
 type JobState = "queued" | "confirming" | "running" | "completed" | "failed" | "cancelled" | "skipped";
 export type Job = {
@@ -30,6 +31,7 @@ export type Job = {
   detail: string;
   batch: Batch;
   destination?: string;
+  progress?: CopyProgress;
 };
 type Conflict = { job: Job; overwrite: boolean; moreInBatch: boolean };
 
@@ -46,7 +48,7 @@ export function pending(job: Job) {
 
 function batchPrefix(items: Job[], start: number) {
   const first = items[start];
-  if (!first?.batch.canGroup) return [];
+  if (!first?.batch.canGroup || first.batch.policy === "rename") return [];
   const { pane, directory, upload } = first.request;
   if (upload && pane.server) return [];
   const prefix: Job[] = [];
@@ -66,14 +68,20 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
   const active = signal<ActiveTransfer | null>(null);
   const groupInFlight = signal(new Set<number>());
   const policy = signal<ConflictPolicy>("ask");
+  const applyConflictToBatch = signal(false);
   const conflict = signal<Conflict | null>(null);
   let answer: ((action: ConflictAction) => void) | undefined;
   let preferenceChanged = false;
+  let conflictScopeWrite = Promise.resolve();
   let draining = false;
 
   void Storage.getItem("transferConflictPolicy").then((saved) => {
     const value = conflictPolicies.find(item => item.value === saved)?.value;
     if (value && !preferenceChanged) policy.set(value);
+  }).catch(() => {});
+
+  const conflictScopeReady = Storage.getItem(applyConflictToBatchKey).then(saved => {
+    applyConflictToBatch.set(saved === "true");
   }).catch(() => {});
 
   async function selectPolicy(value: ConflictPolicy) {
@@ -82,21 +90,31 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
     policy.set(value);
   }
 
-  function updateJob(id: number, state: JobState, detail: string, destination?: string) {
-    jobs.update(items => items.map(job => job.id === id ? { ...job, state, detail, destination } : job));
+  function setApplyConflictToBatch(checked: boolean) {
+    applyConflictToBatch.set(checked);
+    conflictScopeWrite = conflictScopeWrite
+      .then(() => Storage.setItem(applyConflictToBatchKey, String(checked)))
+      .catch(() => {});
+  }
+
+  function updateJob(id: number, state: JobState, detail: string, result?: Pick<Job, "destination" | "progress">) {
+    jobs.update(items => items.map(job => job.id === id ? {
+      ...job, state, detail, destination: result?.destination, progress: result?.progress,
+    } : job));
   }
 
   function updateJobs(group: Job[], state: JobState, detail = "") {
     const ids = new Set(group.map(job => job.id));
     jobs.update(items => items.map(job => ids.has(job.id) && job.state !== "cancelled"
-      ? { ...job, state, detail } : job));
+      ? { ...job, state, detail, progress: undefined } : job));
   }
 
-  function resolveConflict(action: ConflictAction) {
+  function resolveConflict(action: ConflictAction, applyToBatch = false) {
     const current = conflict();
     if (!current || !answer) return;
-    if ((action === "overwrite" || action === "overwrite-batch") && !current.overwrite) return;
+    if (action === "overwrite" && !current.overwrite) return;
     if (action === "rename" && current.job.request.upload) return;
+    if (applyToBatch && current.moreInBatch && action !== "cancel") current.job.batch.policy = action;
     const resolve = answer;
     answer = undefined;
     conflict.set(null);
@@ -121,10 +139,10 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
     active.set({ id, phase: "unavailable" });
     const timer = setInterval(() => {
       void refresh(id);
-      const progress = Rex.progress();
+      const progress = Rex.copyProgress();
       const job = jobs().find(item => item.id === id);
-      if (job?.state === "running" && progress && progress !== job.detail) {
-        updateJob(id, "running", progress);
+      if (job?.state === "running" && progress.detail && progress.detail !== job.detail) {
+        updateJob(id, "running", progress.detail, { progress });
       }
     }, 240);
     try {
@@ -136,6 +154,7 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
   }
 
   async function chooseConflict(job: Job, result: CopyResult): Promise<CopyPolicy | null> {
+    await conflictScopeReady;
     updateJob(job.id, "confirming", result.detail);
     const action = await new Promise<ConflictAction>((resolve) => {
       answer = resolve;
@@ -149,16 +168,18 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
       updateJob(job.id, action === "cancel" ? "cancelled" : "skipped", result.detail);
       return null;
     }
-    if (action === "overwrite-batch") job.batch.policy = "overwrite";
-    return action === "rename" ? "rename" : "overwrite";
+    return action;
   }
 
-  function finishJob(job: Job, result: CopyResult | undefined, uploads: TransferRequest[]) {
+  function finishJob(job: Job, result: CopyResult | undefined, uploads: TransferRequest[], progress?: CopyProgress) {
     if (result?.state === "cancelled" || result?.state === "skipped" || result?.state === "failed") {
       updateJob(job.id, result.state, result.detail);
       return;
     }
-    updateJob(job.id, "completed", result?.detail ?? Rex.progress(), result?.destination ?? undefined);
+    updateJob(job.id, "completed", result?.detail ?? progress?.detail ?? "", {
+      destination: result?.destination ?? undefined,
+      progress,
+    });
     const { request } = job;
     if (request.upload && !uploads.some(item => item.pane === request.pane && item.directory === request.directory)) {
       uploads.push(request);
@@ -176,7 +197,7 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
           request.name, request.folder, request.existing, strategy,
         ));
         if (result?.state !== "conflict") {
-          finishJob(job, result, uploads);
+          finishJob(job, result, uploads, Rex.copyProgress());
           return;
         }
         const next = await chooseConflict(job, result);
@@ -299,6 +320,8 @@ export function createTransferQueue(onUpload: (request: TransferRequest) => void
     canCancelBatchItem: (id: number) => groupInFlight().has(id),
     conflict,
     resolveConflict,
+    applyConflictToBatch,
+    setApplyConflictToBatch,
     policy,
     selectPolicy,
     enqueue,

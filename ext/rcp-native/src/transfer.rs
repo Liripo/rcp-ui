@@ -1,5 +1,6 @@
 use super::{Pane, listing, rex};
 use crate::language::tr;
+use nsh_core::prelude::JsObject;
 use std::{
     io::{BufReader, ErrorKind, Read},
     path::{Path, PathBuf},
@@ -10,7 +11,19 @@ use std::{
 mod batch;
 pub(super) use batch::{BatchItem, copy_batch};
 
-static PROGRESS: Mutex<String> = Mutex::new(String::new());
+/// The latest copy status, with byte counts when the transport exposes them.
+#[derive(Clone, Debug, Default, JsObject)]
+pub struct CopyProgress {
+    pub detail: String,
+    pub bytes: Option<u64>,
+    pub total: Option<u64>,
+}
+
+static PROGRESS: Mutex<CopyProgress> = Mutex::new(CopyProgress {
+    detail: String::new(),
+    bytes: None,
+    total: None,
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictPolicy {
@@ -55,10 +68,15 @@ impl ConflictPolicy {
 }
 
 pub fn progress() -> String {
+    PROGRESS.lock().unwrap().detail.clone()
+}
+
+pub(super) fn copy_progress() -> CopyProgress {
     PROGRESS.lock().unwrap().clone()
 }
-pub(super) fn report(detail: String) {
-    *PROGRESS.lock().unwrap() = detail;
+
+pub(super) fn report(progress: CopyProgress) {
+    *PROGRESS.lock().unwrap() = progress;
 }
 
 pub(super) fn rex_copy(pane: &Pane, source: &str, dest: &str, folder: bool) -> Result<(), String> {
@@ -93,7 +111,10 @@ fn rex_copy_sources<'a>(
         let text = String::from_utf8_lossy(line).trim().to_owned();
         if !text.is_empty() {
             if text.contains(" / ") {
-                *PROGRESS.lock().unwrap() = text.clone();
+                report(CopyProgress {
+                    detail: text.clone(),
+                    ..CopyProgress::default()
+                });
             }
             last = text;
         }
@@ -256,7 +277,7 @@ pub fn copy_job(
     policy: ConflictPolicy,
     gate: &super::transfer_control::Gate,
 ) -> Result<CopyOutcome, String> {
-    PROGRESS.lock().unwrap().clear();
+    report(CopyProgress::default());
     let local = Path::new(local);
     if !local.is_absolute()
         || name.is_empty()
@@ -614,6 +635,14 @@ mod tests {
             std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
             "keep"
         );
+        let staged = tmp.path().join("new-download");
+        std::fs::write(&staged, "new file").unwrap();
+        let new_file = dest.join("new.txt");
+        assert_eq!(
+            publish_local(&staged, &new_file, LocalKind::Leaf, ConflictPolicy::Rename),
+            Ok(CopyOutcome::Completed)
+        );
+        assert_eq!(std::fs::read_to_string(new_file).unwrap(), "new file");
     }
 
     #[test]

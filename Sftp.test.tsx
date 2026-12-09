@@ -1,4 +1,4 @@
-import { expect, open as openApp, test, type OpenOptions } from "nsh/test";
+import { expect, open as openApp, test, type App, type OpenOptions } from "nsh/test";
 import type { CopyResult, Entry, Pane, Rex } from "rcp-native";
 import { pathFromInput } from "./src/panel";
 
@@ -17,6 +17,7 @@ const open = (entry: string, options?: OpenOptions) => openApp(entry, {
 });
 
 const url = "rcp-ui://browse?server=lab&session=test&block=test";
+const batchConflictScope = "label:应用于本批其余同名项";
 const file = (name: string) => ({ name, file: true, symlink: false, size: 8 });
 const folder = (name: string) => ({ name, file: false, symlink: false, size: null });
 const listing = (path: string, entries: Entry[] = [file("sample.txt")]) => ({ path, entries, truncated: false });
@@ -454,12 +455,62 @@ test("合并下载遇到同名项时等待选择，再处理剩余文件", async
   await app.press("下载");
   await app.waitFor("label:同名冲突");
   expect(singleCalls).toEqual([]);
+  expect(app.accessibility(batchConflictScope)?.checked).toBe("false");
   await app.press("跳过");
   await app.waitFor("第一项已保存");
   await app.waitFor("已跳过");
   await app.waitFor("第三项已保存");
   expect(batchCalls.map(batchTransferArgs)).toEqual([[false, "/work", items, "ask"]]);
   expect(singleCalls.map(args => args.slice(2))).toEqual([[false, "/tmp/downloads/third.txt", "/work", "third.txt", false, "", "ask"]]);
+});
+
+test("跳过本批同名项只影响当前批次，并保留可下载的文件", async () => {
+  const items = ["first.txt", "second.txt", "third.txt"].map(name => ({ name, local: `/tmp/downloads/${name}` }));
+  const conflict = { state: "conflict", overwrite: false, detail: "目标已存在同名项" };
+  const batchCalls: BatchCall[] = [];
+  const singlePolicies: string[] = [];
+  const app = await open("./App.tsx", {
+    platform: "macos",
+    height: 540,
+    urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work", items.map(({ name }) => file(name))),
+      "Rex.pickBatchDownloads": {
+        directory: "/tmp/downloads", items: items.map(({ name, local }) => ({ name, path: local, detail: "" })),
+      },
+      "Rex.pick": { directory: "/tmp/downloads", paths: ["/tmp/downloads/first.txt"], existing: "" },
+      "Rex.copyBatch": (...args: BatchCall) => {
+        batchCalls.push(args);
+        if (args[5] === "ask") return [conflict];
+        return [{ state: "skipped", detail: "第二项与目标重名" }, { state: "completed", detail: "第三项已保存" }];
+      },
+      "Rex.copy": (...args: Parameters<typeof Rex.copy>) => {
+        singlePolicies.push(args[8]);
+        return args[8] === "ask" ? conflict : { state: "skipped", detail: "目标已存在同名项" };
+      },
+    } },
+  });
+  await app.press("label:first.txt");
+  await app.keyboard.press("cmd+a");
+  await app.press("下载");
+  await app.waitFor(batchConflictScope);
+  expect(app.accessibility(batchConflictScope)?.checked).toBe("false");
+  await app.press(batchConflictScope);
+  await app.press("跳过");
+  await app.waitFor("第三项已保存");
+  expect(app.count("text:已跳过")).toBe(2);
+  expect(singlePolicies).toEqual([]);
+  expect(batchCalls.map(batchTransferArgs)).toEqual([
+    [false, "/work", items, "ask"],
+    [false, "/work", items.slice(1), "skip"],
+  ]);
+
+  await app.press("label:first.txt");
+  await app.press("下载");
+  await app.waitFor("label:同名冲突");
+  expect(app.shows(batchConflictScope)).toBe(false);
+  expect(singlePolicies).toEqual(["ask"]);
+  await app.press("跳过");
 });
 
 test("合并下载进行时可取消单个文件，其他文件继续完成", async () => {
@@ -512,6 +563,7 @@ test("合并下载进行时可取消单个文件，其他文件继续完成", as
 
 test("冲突可跳过、覆盖本批或重命名，批次决定不会影响下一批", async () => {
   const calls: string[] = [];
+  const revealPaths: string[] = [];
   let batchCalls = 0;
   const names = ["first.txt", "second.txt", "third.txt"];
   const app = await open("./App.tsx", {
@@ -526,6 +578,11 @@ test("冲突可跳过、覆盖本批或重命名，批次决定不会影响下�
       })) }),
       "Rex.pick": { directory: "C:\\Downloads", paths: ["C:\\Downloads\\first.txt"], existing: "" },
       "Rex.copyBatch": () => { batchCalls++; return null; },
+      "Rex.copyProgress": { detail: "8 B / 8 B, 1 / 1 项", bytes: 8, total: 8 },
+      "Rex.revealDownload": (path: string) => {
+        revealPaths.push(path);
+        throw new Error("下载项已移动或删除");
+      },
       "Rex.copy": (...args: unknown[]) => {
         const [, , , , , name, , , policy] = args;
         calls.push(`${name}:${policy}`);
@@ -541,10 +598,12 @@ test("冲突可跳过、覆盖本批或重命名，批次决定不会影响下�
   await app.press("label:first.txt");
   await app.keyboard.press("ctrl+a");
   await app.press("下载");
-  await app.waitFor("label:同名冲突");
+  await app.waitFor(batchConflictScope);
+  expect(app.accessibility(batchConflictScope)?.checked).toBe("false");
   await app.press("跳过");
-  await app.waitFor("覆盖本批同名项");
-  await app.press("覆盖本批同名项");
+  await app.waitFor("label:同名冲突 >> text:/^second\\.txt$/");
+  await app.press(batchConflictScope);
+  await app.press("覆盖");
   await app.waitUntil(() => calls.length === 4);
   await app.waitFor("label:同名冲突", { state: "gone" });
   expect(calls).toEqual(["first.txt:ask", "second.txt:ask", "second.txt:overwrite", "third.txt:overwrite"]);
@@ -556,6 +615,9 @@ test("冲突可跳过、覆盖本批或重命名，批次决定不会影响下�
   await app.press("重命名保留");
   await app.waitFor("已另存为 first (2).txt");
   expect(calls.slice(-2)).toEqual(["first.txt:ask", "first.txt:rename"]);
+  await app.press("label:定位下载项 first.txt");
+  await app.waitFor("下载项已移动或删除");
+  expect(revealPaths).toEqual(["C:\\Downloads\\first (2).txt"]);
 
   await app.press("label:打开设置");
   await app.press("label:同名传输处理");
@@ -565,6 +627,62 @@ test("冲突可跳过、覆盖本批或重命名，批次决定不会影响下�
   await app.press("下载");
   await app.waitFor("按默认策略跳过");
   expect(calls.at(-1)).toBe("first.txt:skip");
+});
+
+test("重命名保留只应用当前批次，复选框勾选和取消勾选在重启后保留", async () => {
+  const names = ["first.txt", "second.txt"];
+  const items = names.map(name => ({ name, path: `/tmp/downloads/${name}`, detail: "" }));
+  const conflict = { state: "conflict", overwrite: true, detail: "目标已存在同名项" };
+  const batchPolicies: string[] = [];
+  const copies: string[] = [];
+  const options: OpenOptions = {
+    platform: "macos",
+    height: 540,
+    urlScheme: url,
+    modules: { "rcp-native": {
+      "Rex.connect": listing("/work", names.map(file)),
+      "Rex.pickBatchDownloads": { directory: "/tmp/downloads", items },
+      "Rex.copyBatch": (...args: BatchCall) => {
+        batchPolicies.push(args[5]);
+        return [conflict];
+      },
+      "Rex.copy": (...args: Parameters<typeof Rex.copy>) => {
+        const [, , , , , name, , , policy] = args;
+        copies.push(`${name}:${policy}`);
+        if (policy === "ask") return conflict;
+        return { state: "completed", detail: `${name} 已重命名` };
+      },
+    } },
+  };
+  async function startBatch(app: App) {
+    await app.press("label:first.txt");
+    await app.keyboard.press("cmd+a");
+    await app.press("下载");
+    await app.waitFor(batchConflictScope);
+  }
+
+  const app = await open("./App.tsx", options);
+  await startBatch(app);
+  expect(app.accessibility(batchConflictScope)?.checked).toBe("false");
+  await app.press(batchConflictScope);
+  await app.waitUntil(() => app.storage().applyConflictToBatch === "true");
+  await app.press("重命名保留");
+  await app.waitFor("second.txt 已重命名");
+  expect(copies).toEqual(["first.txt:rename", "second.txt:rename"]);
+
+  await startBatch(app);
+  expect(batchPolicies).toEqual(["ask", "ask"]);
+  expect(app.accessibility(batchConflictScope)?.checked).toBe("true");
+
+  const checked = await open("./App.tsx", { ...options, storage: app.storage() });
+  await startBatch(checked);
+  expect(checked.accessibility(batchConflictScope)?.checked).toBe("true");
+  await checked.press(batchConflictScope);
+  await checked.waitUntil(() => checked.storage().applyConflictToBatch === "false");
+
+  const unchecked = await open("./App.tsx", { ...options, storage: checked.storage() });
+  await startBatch(unchecked);
+  expect(unchecked.accessibility(batchConflictScope)?.checked).toBe("false");
 });
 
 test("多选复制整组路径，Delete 和右键删除使用同一组选中项", async () => {

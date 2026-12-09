@@ -18,9 +18,6 @@
 2. 通过 Rex 的 **Remote Hosts** 连接目标主机。
 3. 聚焦远端终端，按文件面板显示的快捷键。
 
-快捷键只在通过 **Remote Hosts** 连接的远端终端中打开文件面板。本地终端会提示先连接远端，不打开文件面板。
-
-点击标题栏最右侧的齿轮打开设置。点击左侧的 RCP UI 标志查看版本和项目链接。在 **界面语言** 中选择 **跟随系统**、**简体中文** 或 **English**。默认按系统首选语言顺序匹配，无法匹配时使用简体中文。选择立即生效，重启后仍会保留。
 
 ## 浏览、上传和下载
 
@@ -48,12 +45,12 @@
 | 取消或重试 | 等待中的任务和正在复制的 SFTP 任务可取消。失败后可按原主机和路径重试。点 **传输详情** 查看任务两端的路径 |
 
 
-# 开发文档
+## 开发文档
 
 [开发文档](./DEVELOPMENT.md)
 
-# 附录
+## 致谢
 
-1. [nsh](https://nsh.dev)
-2. sftp 功能部分参考 [NyaTerm](https://github.com/nyakang/nyaterm)。
-3. [rex](https://www.superlogical.com/rex)
+- 桌面界面使用 [NSH](https://nsh.dev) 构建。
+- SFTP 功能的实现参考了 [NyaTerm](https://github.com/nyakang/nyaterm)。
+- 终端会话、快捷键唤起和目录同步依托 [Rex](https://www.superlogical.com/rex)。
